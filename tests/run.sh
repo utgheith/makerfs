@@ -1249,6 +1249,63 @@ check "    a value of another type, said" "mtree: error: \$mtree.depth: 'x' isn'
   "$(cd "$old" && env mtree.depth=x "$here/tools/mtree" 2>&1 | tail -1)"
 rm -rf "$old"
 
+echo "# from-scratch consistency: the store, after all of the above, as an empty one"
+# (DESIGN's mental model: what the store holds is what a fresh evaluation
+# would give. Every product of the example's own directories, their
+# makers deterministic, read from this workspace's store, which has seen
+# the edits, versions and failures above, and from an empty one;
+# the instances people made, which are in the store, not the tree, made
+# in the empty one too.)
+# (each path below the mount's DIRs, in order, as what it is: a file's
+# bytes' hash, or why it can't be read; a link's target; a directory)
+walk() { # MOUNT DIR...
+  python3 - "$@" <<'EOS'
+import hashlib, os, sys
+mount, dirs = sys.argv[1], sys.argv[2:]
+def show(rel, p):
+    if os.path.islink(p):
+        return f"{rel} -> {os.readlink(p)}"
+    if os.path.isdir(p):
+        return f"{rel}/"
+    try:
+        with open(p, "rb") as f:
+            return f"{rel} {hashlib.sha256(f.read()).hexdigest()[:16]}"
+    except OSError as e:
+        return f"{rel} ! {e.strerror}"
+for d in dirs:
+    todo = [d]
+    while todo:
+        rel = todo.pop()
+        p = os.path.join(mount, rel)
+        print(show(rel, p))
+        if os.path.isdir(p) and not os.path.islink(p):
+            try:
+                names = sorted(os.listdir(p), reverse=True)
+            except OSError as e:
+                print(f"{rel}/ ! {e.strerror}")
+                continue
+            todo.extend(os.path.join(rel, n) for n in names)
+EOS
+}
+dirs=$(ls "$here/example")
+mounted
+# (the instances people made: --clean, above, emptied the store of them)
+mkdir teams/red/runs/000 teams/blue/runs/001
+warm=$(walk "$mnt" $dirs)
+made=$(cd "$mnt" && ls -d teams/*/runs/* | grep -v '<')
+unmounted
+cold="$ws-cold"
+rm -rf "$cold" && mkdir -p "$cold" && ln -s "$work/tree" "$cold/tree"
+env -u MAKERFS_LOG "$here/target/debug/makerfs" "$cold" 2> /dev/null & cfs=$!
+for _ in $(seq 50); do mountpoint -q "$cold/mount" && break; sleep 0.1; done
+for r in $made; do mkdir "$cold/mount/$r"; done
+coldw=$(walk "$cold/mount" $dirs)
+kill -TERM $cfs; wait $cfs
+check "  what the store holds is what an empty store makes" "" "$(diff <(echo "$warm") <(echo "$coldw"))"
+check "    (of every path, products, failures and instances among them: none missing)" "" \
+  "$(for x in 'greetings/alice.txt ' 'loop/x ! ' 'teams/red/runs/000/outcome ' 'nested/'; do grep -q "^$x" <<< "$warm" || echo "$x"; done)"
+rm -rf "$cold"
+
 # (unmounted from outside, not by makerfs)
 mounted
 cd "$here"

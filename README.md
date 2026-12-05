@@ -12,7 +12,7 @@ is a course's autograder.
 
 | You want to... | Read |
 |---|---|
-| learn the ideas behind it | [The ideas it's built on](#the-ideas-its-built-on), then [DESIGN.md](DESIGN.md) |
+| learn the ideas behind it | [The ideas it's built on](#the-ideas-its-built-on), [The mental model](DESIGN.md#the-mental-model), then [DESIGN.md](DESIGN.md) |
 | try it on your own project | [A first example](#a-first-example), [Quick start](#quick-start), then [DESIGN.md](DESIGN.md) |
 | write or change makers | [A first example](#a-first-example), [The maker protocol](DESIGN.md#the-maker-protocol), [In the mount](#in-the-mount), [mdeps](#mdeps-what-a-product-was-made-from), [Testing](#testing) |
 | run makerfs on a server | [Building](#building), [Keeping a mount up for good](#keeping-a-mount-up-for-good), [mpod](#mpod-run-a-script-on-the-mount-in-a-container), [mzfs](#mzfs-a-zfs-file-system-for-a-workspace), [Settings](#settings) |
@@ -32,7 +32,8 @@ shows up in makerfs, and where to read more:
 |---|---|---|
 | **Lazy evaluation** | A file is made only when it's read, never ahead of time. | [Reading](DESIGN.md#reading) |
 | **Memoization, incremental computation** | A made file is kept and reused until an input changes. | [Transactions](DESIGN.md#transactions), [Versions](DESIGN.md#versions); *Build Systems à la Carte* (Mokhov, Mitchell, Peyton Jones, 2018) |
-| **Dynamic dependency tracking** | What a maker reads is recorded as it runs, not declared up front (unlike a Makefile). | [Transactions](DESIGN.md#transactions) |
+| **Dynamic dependency tracking** | What a maker reads is recorded as it runs, not declared up front (unlike a Makefile). | [Transactions](DESIGN.md#transactions), [The mental model](DESIGN.md#the-mental-model) |
+| **Monads, functional reactive programming** | A maker is a monadic build task: it reads only through `req`, which records what it reads. A path's value is what a lazy, pure program would compute from a changing tree; tracking only avoids evaluating again. | [The mental model](DESIGN.md#the-mental-model) |
 | **File systems in user space** | makerfs is an ordinary program that the kernel asks for files, through FUSE. | [The tree](DESIGN.md#the-tree), [The maker protocol](DESIGN.md#the-maker-protocol) |
 | **Transactions, crash consistency** | A production's output and what it read are committed together; a failed one's output is discarded. | [Transactions](DESIGN.md#transactions), [Persistence](DESIGN.md#persistence) |
 | **Copy-on-write snapshots, Merkle trees** | The store is plain files. ZFS, under it, is a copy-on-write tree whose every block is checksummed in its parent (a Merkle tree), so its snapshots, the store's history, are instant and cheap. | [The store as files, history as snapshots](DESIGN.md#the-store-as-files-history-as-snapshots) |

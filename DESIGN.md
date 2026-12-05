@@ -387,6 +387,106 @@ class Greetings(makerfs.Maker):
   the same number, leaves what was made as it was (mdeps shows the
   version each read).
 
+## The mental model
+
+### What a path means: a lazy program
+
+The tree is an object graph, read lazily:
+
+| makerfs | in a program |
+|---|---|
+| a path, `teams/red/runs/000/outcome` | field access, `teams("red").runs("000").outcome` |
+| a file people write | a stored field |
+| a made file | a `lazy val` (Python's `@cached_property`) |
+| a template, `<team>` | a class; its instances, a `Map[String, Team]` |
+| a template's variables (`team`, `n`) | constructor parameters, the outer ones in scope, as in an inner class |
+| `names()` | the map's keys |
+| `mkdir runs/007` | a key put in, by a constructor that checks it (`<run:999>`, a key's type) |
+| `(maker:ccc)`, `(maker:99)`, `(maker)` | a `match` on the name, `(maker)` its `case _` |
+| a link (`first@`) | a reference to another object |
+| `version()` | Java's `serialVersionUID`: a new one, and what's kept is stale |
+
+But the world changes, and a `lazy val` is evaluated once. So:
+
+- **The meaning.** A path's value is what a lazy, pure program would
+  compute from the tree and the clocks, now: call-by-need over a world
+  that changes. In functional reactive programming's terms, a source is
+  a *behavior* (a value over time) and a clock an *event stream*; a
+  product is a behavior derived from them, pulled when it's read.
+- **The implementation.** Dependency tracking only avoids evaluating
+  again what can't have changed. Its contract is *from-scratch
+  consistency*, as in incremental computation (Adapton, Salsa): what
+  the store holds is what a fresh evaluation, from an empty store,
+  would give.
+
+A tree that names its inputs needs little tracking. The grader's runs
+are at `runs/<student>/<commit>/<override>/<test>/<hash>`: a commit and
+a hash never change, so what's below them is a pure function of its
+path, made once and never stale. What changes there over time is little:
+which courses, projects and students there are, which commits a student
+has (the server, through clocks), and the makers' code. That's what
+tracking is for. So the rule for makers: key what's made by what it's
+made from (a commit, a content hash), and its subtree never changes.
+
+Where makerfs isn't from-scratch consistent, on purpose:
+
+- **Nondeterminism.** A flaky test gives two answers to one question.
+  The first one made is the one kept, as a `lazy val` is evaluated once:
+  the store is the record, not just a cache. For a grader that's what's
+  wanted: a run of a commit doesn't change by itself.
+- **Versions.** A maker edited with its version kept asserts that it
+  computes the same function; makerfs can't check that, and keeps what
+  the old code made. Consistent, then, up to what the versions assert.
+- **The outside world, without a clock** (see Prototype limits): a read
+  makerfs doesn't see, as `unsafePerformIO` is to a monad.
+
+Pruning (`--prune`) is garbage collection: what no path reaches goes.
+
+### What a maker is: a monadic build task
+
+*Build Systems à la Carte* (Mokhov, Mitchell and Peyton Jones, ICFP
+2018) models a build task as code that gets its inputs only through a
+`fetch :: k -> f v`, for some context `f`: an *Applicative* if a task's
+inputs are known before it runs (Make), a *Monad* if what it reads next
+may depend on what it read (Shake, Excel). A maker is monadic: its
+`list()` decides what names there are, and its `produce()` reads what
+its reads point it to. `req` is its `fetch`, the makerfs monad (Shake's
+`Action`):
+
+- a *Reader* of a consistent snapshot (the request's transaction, its
+  view);
+- a *Writer* of what it reads (its read set: its dependencies);
+- *failure* (and an opinion, happy or sad, which is a result, not one);
+- controlled *IO*: programs (`req.run`), a scratch space, what it says.
+
+Python enforces no monad, so makerfs keeps a maker in it two ways:
+
+- **`req` as a capability**, passed explicitly: nothing reads, runs or
+  says anything for a request unless it's given `req` (see The maker
+  protocol). The process's directory is an empty one outside the
+  mount, so a relative `open()` finds nothing rather than something
+  unrecorded.
+- **Tracing.** A program `req.run` starts in a view is in the monad
+  without knowing it: every read it makes through FUSE is recorded.
+  That's the other family of build systems, which trace what a command
+  touches instead of being told: tup (with FUSE too) and Mitchell's
+  Rattle. makerfs has both: a monad for makers' code, tracing for the
+  programs they run. (One run in a product reads the product, once: its
+  own reads aren't traced.)
+
+In the paper's terms, makerfs is:
+
+| | makerfs | as |
+|---|---|---|
+| dependencies | dynamic (monadic) | Shake, Excel |
+| scheduler | suspending: a production waits on what it reads, made on demand | Shake |
+| rebuilder | verifying traces: each read's version, not its value | Shake |
+| early cutoff | yes: the same bytes again change nothing | Shake |
+
+Shake, then, plus what a file system brings: transactions (each request
+reads one consistent snapshot), tracing for free, a tree anyone can
+browse, and history (see The store as files, history as snapshots).
+
 ## Persistence
 
 The store outlives the mount. The next run over the same tree, with the
