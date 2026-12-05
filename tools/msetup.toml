@@ -1,0 +1,27 @@
+# generated from schema/formats.scala by schema/generate.scala (make schema): don't edit
+#
+# msetup's settings: every one, with its default (msetup has none of its
+# own). Over them, in order: ./local.toml's [msetup] table, the
+# environment's msetup.KEY=VALUE, and the command line (see
+# tools/mconfig.py). "" is a setting not set. Relative paths are from where
+# msetup is run.
+
+# The makerfs repository, REPO[#BRANCH]; "": the origin of the checkout
+# msetup is in, at its branch (--makerfs).
+makerfs = ""
+
+# The accounts with a mount, NAME=REPO[#BRANCH]: each over REPO's tree
+# (--account, again for each).
+account = []
+
+# The ZFS pool (--pool).
+pool = "rp2"
+
+# The machine's name; "": its short host name (--machine).
+machine = ""
+
+# Enable and start each account's makerfs (--start).
+start = false
+
+# Say what would be done, and do nothing (--dry-run).
+dry-run = false

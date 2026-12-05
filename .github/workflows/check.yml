@@ -1,0 +1,32 @@
+# `cargo fmt --check`, `make lint` and `make test`, on every push and pull
+# request.
+name: check
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: format, lint, unit tests
+    runs-on: ubuntu-24.04
+    env:
+      # (clippy's warnings fail it here, as they'd be fixed at home)
+      RUSTFLAGS: -D warnings
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          # (the makers' library uses `type` statements: 3.12 or newer)
+          python-version: "3.13"
+      - run: pip install mypy==2.4.1
+      - run: cargo fmt --check
+      - run: make lint PROFILE=debug
+      - run: make test PROFILE=debug

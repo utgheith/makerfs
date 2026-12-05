@@ -1,0 +1,176 @@
+#!/usr/bin/env -S python3 -P
+"""mstat [-o] [-t] [-y] [WORKSPACE [INTERVAL [COUNT]]]: like iostat (or vmstat),
+but what a makerfs mount does.
+
+With no INTERVAL, a line: what it did since it was mounted, a second on
+average. With one, that line, then a line each INTERVAL seconds, of what it
+did in it, a second on average; COUNT lines in all, if given (else till ^C).
+As iostat, it reads counters that only go up (WORKSPACE/mount/.status's "counts",
+which makerfs keeps from its mount) and prints the difference.
+
+  req/s    requests the mount handled (lookups, reads, ...)
+  ms       how long each took, on average (milliseconds)
+  look/s   lookups (a name in a directory: a path's every name, each time)
+  read/s   reads (of a file's bytes), and rMB/s, their bytes (MB: 10^6)
+  write/s  writes (to a source), and wMB/s
+  ask/s    products (and lists) asked for: hit%, of them, there already,
+           fresh (a failure kept too); made/s, to be made
+  chg/s    productions ended: changed what was there; same/s, made the
+           same; fail/s, failed (absent and aborted ones: -o)
+  work     productions at work now, and wait, those blocked (on another, or
+           for a turn at something): as they are, not a second's
+  happy    makers' happy and sad (req.happy, req.sad), in the interval
+
+  -o  and a line per kind of request: how many a second, and how long each
+      took on average (iostat -x's)
+  -t  each line's time first
+  -y  not the first line (what it did since it was mounted), as iostat -y
+"""
+
+import argparse
+import json
+import signal
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+# (mconfig.py, beside this: python3 -P doesn't look there itself)
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import mconfig  # noqa: E402
+import mformats  # noqa: E402
+
+COLUMNS = [
+    # (name, width)
+    ("req/s", 8), ("ms", 6), ("look/s", 8), ("read/s", 8), ("rMB/s", 7), ("write/s", 8), ("wMB/s", 7),
+    ("ask/s", 7), ("hit%", 5), ("made/s", 7), ("chg/s", 6), ("same/s", 7), ("fail/s", 7),
+    ("work", 5), ("wait", 5), ("happy", 6), ("sad", 5),
+]
+# (a header every so many lines, as vmstat's)
+REPEAT = 20
+
+
+def snapshot(mount: Path) -> dict[str, Any]:
+    """the status's totals, with what's being made now counted: work, wait"""
+    try:
+        totals, *made = (json.loads(line) for line in (mount / ".status").read_text().splitlines())
+    except OSError as e:
+        sys.exit(f"mstat: {mount}/.status: {e.strerror}")
+    if "counts" not in totals:
+        sys.exit(f"mstat: {mount}'s makerfs counts nothing mstat reads: it's older than mstat")
+    totals["work"] = sum(1 for m in made if m.get("working"))
+    totals["wait"] = len(made) - totals["work"]
+    t: dict[str, Any] = totals
+    return t
+
+
+def rates(now: dict[str, Any], then: dict[str, Any] | None) -> tuple[list[float | None], dict[str, tuple[float, float]]]:
+    """the columns' values, and each kind of request's (a second, ms each):
+    what changed from `then` to `now`, a second on average (from the mount,
+    with no `then`)"""
+    c, was = now["counts"], (then or {}).get("counts", {})
+    secs: float = max(float(now["secs"]) - float((then or {}).get("secs") or 0.0), 1e-9)
+
+    def d(k: str) -> float:
+        return float(c.get(k, 0) - was.get(k, 0))
+
+    ops, ops_was = c.get("ops", {}), was.get("ops", {})
+    by_op = {}
+    for op, (n, t) in ops.items():
+        n0, t0 = ops_was.get(op, (0, 0.0))
+        if n - n0:
+            by_op[op] = ((n - n0) / secs, (t - t0) / (n - n0) * 1e3)
+    count = sum(ops[o][0] - ops_was.get(o, (0, 0.0))[0] for o in ops)
+    took = sum(ops[o][1] - ops_was.get(o, (0, 0.0))[1] for o in ops)
+
+    def per(name: str) -> float:
+        return float(ops.get(name, (0, 0.0))[0] - ops_was.get(name, (0, 0.0))[0]) / float(secs)
+
+    asked = d("hits") + d("made")
+    row = [
+        count / secs, took / count * 1e3 if count else None,
+        per("lookup"), per("read"), d("read_bytes") / secs / 1e6, per("write"), d("written_bytes") / secs / 1e6,
+        asked / secs, 100 * d("hits") / asked if asked else None, d("made") / secs,
+        d("changed") / secs, d("unchanged") / secs, d("failed") / secs,
+        now["work"], now["wait"],
+        now.get("happy", 0) - (then or {}).get("happy", 0), now.get("sad", 0) - (then or {}).get("sad", 0),
+    ]
+    return row, by_op
+
+
+def cell(v: float | None, width: int, whole: bool) -> str:
+    if v is None:
+        return "-".rjust(width)
+    if whole or v == int(v) and abs(v) >= 100:
+        return f"{int(v)}".rjust(width)
+    return (f"{v:.1f}" if abs(v) < 1000 else f"{v:.0f}").rjust(width)
+
+
+def header(stamped: bool) -> str:
+    h = "".join(name.rjust(w) for name, w in COLUMNS)
+    return (" " * 9 + h) if stamped else h
+
+
+def line(row: list[float | None], stamped: bool) -> str:
+    # (the counts as they are, and the happy and sad, are whole)
+    whole = {"work", "wait", "happy", "sad"}
+    out = "".join(cell(v, w, name in whole) for (name, w), v in zip(COLUMNS, row))
+    return (datetime.now().strftime("%H:%M:%S ") + out) if stamped else out
+
+
+def ops_lines(by_op: dict[str, tuple[float, float]]) -> list[str]:
+    return [f"  {op:<10}{n:>10.1f}/s {ms:>9.2f}ms" for op, (n, ms) in
+            sorted(by_op.items(), key=lambda x: -x[1][0])]
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="like iostat, but what a makerfs mount does",
+                                 argument_default=argparse.SUPPRESS)
+    ap.add_argument("workspace", nargs="?", help="(its mount, WORKSPACE/mount, is counted)")
+    ap.add_argument("interval", type=float, nargs="?", help="seconds between lines (0: one line)")
+    ap.add_argument("count", type=int, nargs="?", help="how many lines (0: until ^C)")
+    ap.add_argument("-o", action="store_true", help="a line per kind of request too")
+    ap.add_argument("-t", action="store_true", help="each line's time first")
+    ap.add_argument("-y", action="store_true", help="not the first line (since mounted)")
+    # (its settings: schema/formats.scala's Mstat)
+    a = mconfig.load(ap, "mstat", mformats.Mstat.from_json, required=("workspace",))
+    mount = Path(a.workspace) / "mount"
+    if not (mount / ".status").exists():
+        sys.exit(f"mstat: {mount} isn't a makerfs mount (no .status)")
+    if a.interval < 0:
+        sys.exit("mstat: the interval is a number of seconds (0: one line)")
+    if a.count < 0:
+        sys.exit("mstat: the count is a number of lines (0: until ^C)")
+    if a.count and not a.interval:
+        sys.exit("mstat: a count needs an interval")
+    if a.y and not a.interval:
+        sys.exit("mstat: -y needs an interval")
+    signal.signal(signal.SIGINT, lambda *_: sys.exit(0))
+    # (a line cut off by a closed pipe, as head's, is no error)
+    signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+
+    # (-y: the first line's an interval's too, from now)
+    then = None
+    if a.y:
+        then = snapshot(mount)
+        time.sleep(a.interval)
+    printed = 0
+    while True:
+        now = snapshot(mount)
+        row, by_op = rates(now, then)
+        if printed % REPEAT == 0 or a.o:
+            print(header(a.t))
+        print(line(row, a.t))
+        if a.o:
+            print("\n".join(ops_lines(by_op)))
+        sys.stdout.flush()
+        printed += 1
+        if not a.interval or (a.count and printed >= a.count):
+            return
+        then = now
+        time.sleep(a.interval)
+
+
+if __name__ == "__main__":
+    main()

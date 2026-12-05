@@ -1,0 +1,16 @@
+# generated from schema/formats.scala by schema/generate.scala (make schema): don't edit
+#
+# mtop's settings: every one, with its default (mtop has none of its own).
+# Over them, in order: ./local.toml's [mtop] table, the environment's
+# mtop.KEY=VALUE, and the command line (see tools/mconfig.py). "" is a
+# setting not set. Relative paths are from where mtop is run.
+
+# The workspace whose mount (WORKSPACE/mount) to watch (WORKSPACE on the
+# command line).
+workspace = "workspace"
+
+# Print it once, no screen redrawn (--once).
+once = false
+
+# How often to redraw, in seconds (-n).
+n = 1.0

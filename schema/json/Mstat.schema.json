@@ -1,0 +1,48 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$comment": "generated from schema/formats.scala by schema/generate.scala (make schema): don't edit",
+  "title": "Mstat",
+  "description": "mstat's settings: every one, with its default (mstat has none of its own). Over them, in order: ./local.toml's [mstat] table, the environment's mstat.KEY=VALUE, and the command line (see tools/mconfig.py). \"\" is a setting not set. Relative paths are from where mstat is run. On the command line: WORKSPACE [INTERVAL [COUNT]].",
+  "type": "object",
+  "properties": {
+    "workspace": {
+      "type": "string",
+      "description": "The workspace whose mount (WORKSPACE/mount) to count.",
+      "default": "workspace"
+    },
+    "interval": {
+      "type": "number",
+      "description": "Seconds between lines; 0: one line, what it did since it was mounted (INTERVAL).",
+      "default": 0.0
+    },
+    "count": {
+      "type": "integer",
+      "description": "How many lines; 0: until ^C (COUNT).",
+      "default": 0
+    },
+    "o": {
+      "type": "boolean",
+      "description": "A line per kind of request too (-o).",
+      "default": false
+    },
+    "t": {
+      "type": "boolean",
+      "description": "Each line's time first (-t).",
+      "default": false
+    },
+    "y": {
+      "type": "boolean",
+      "description": "Not the first line, what it did since it was mounted (-y).",
+      "default": false
+    }
+  },
+  "required": [
+    "workspace",
+    "interval",
+    "count",
+    "o",
+    "t",
+    "y"
+  ],
+  "additionalProperties": false
+}

@@ -1,0 +1,13 @@
+loop.sh
+__pycache__
+/target
+/workspace*
+/local.toml
+# (scala-cli's, building schema/: make schema)
+.loop.sh
+.bsp/
+.metals/
+.scala-build/
+# (scala-cli's, building model/: make model)
+/model/.scala-build
+/model/.bsp

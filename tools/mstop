@@ -1,0 +1,265 @@
+#!/usr/bin/env -S python3 -P
+"""mstop [--timeout SECS] [WORKSPACE]: stops makerfs, once what it's making is made.
+
+  1. Asks makerfs (SIGUSR1) to refuse new requests from outside. Its
+     makers' own requests are still answered, so what's being made can
+     finish, and is kept.
+  2. Waits for what's being made to be made. makerfs then unmounts, saves
+     its snapshot and exits.
+  3. Checks that it's gone: makerfs (all its threads), the makers'
+     process, and everything they ran. Says what isn't, if anything.
+
+WORKSPACE is makerfs's (its mount, WORKSPACE/mount). Without it, it's the
+only makerfs mounted.
+
+  --timeout SECS  if it hasn't stopped by then, stop it at once, as ^C
+                  does: what's still being made is killed, and kept as
+                  not made, to be made at the next run. Meanwhile,
+                  the seconds left are counted down (on a terminal,
+                  each second; else when what's being made changes)
+
+^C, while it waits, stops makerfs at once, as --timeout does when it's
+up; it then goes on to check that everything's gone. Another ^C (or one
+once it's stopping at once, or gone) leaves, as one before it's asked
+makerfs anything does, having done nothing.
+
+Exits 0 if everything's gone, 1 if anything's left, 2 if there's no
+makerfs to stop, 130 if it's left at a ^C.
+"""
+
+import argparse
+import json
+import os
+import signal
+import sys
+import time
+from pathlib import Path
+
+# (mconfig.py, beside this: python3 -P doesn't look there itself)
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import mconfig  # noqa: E402
+import mformats  # noqa: E402
+
+
+def plural(n: int, one: str, many: str) -> str:
+    return f"{n} {one if n == 1 else many}"
+
+
+def mounts() -> list[Path]:
+    """where makerfs is mounted"""
+    found = []
+    for line in Path("/proc/self/mounts").read_text().splitlines():
+        source, at, kind = line.split()[:3]
+        if source == "makerfs" and kind.startswith("fuse"):
+            # (a space in the path is written \040)
+            found.append(Path(at.replace("\\040", " ")))
+    return found
+
+
+def status(mount: Path) -> tuple[dict[str, object], int]:
+    """what MOUNT/.status says: its totals (with makerfs's pid and store),
+    and how many productions are running"""
+    totals, *making = (Path(mount) / ".status").read_text().splitlines()
+    return json.loads(totals), len(making)
+
+
+def started(pid: int) -> str | None:
+    """when process `pid` started (so a new one given the same pid isn't
+    taken for it), or None if there's none"""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except OSError:
+        return None
+    # (the fields after the name, which is in parentheses and may have
+    # spaces in it: the start time is the 22nd field, the 20th of these)
+    return stat.rsplit(")", 1)[1].split()[19]
+
+
+def state(pid: int) -> str:
+    """the process's state: R running, S sleeping, Z exited but not yet
+    reaped by its parent, ..."""
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+    except OSError:
+        return "gone"
+
+
+def threads(pid: int) -> int:
+    try:
+        return len(os.listdir(f"/proc/{pid}/task"))
+    except OSError:
+        return 0
+
+
+def command(pid: int) -> str:
+    try:
+        return Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace").strip()
+    except OSError:
+        return "?"
+
+
+def processes(makerfs: int, store: str) -> dict[int, str]:
+    """makerfs, and every process that's its, by pid (with when it
+    started): what it started, and what they did, and anything with
+    MAKERFS_OUT in the store's tmp/ (as makerfs finds what makers ran,
+    which may have left their parent)"""
+    mark = f"MAKERFS_OUT={store}/tmp/".encode()
+    parents: dict[int, int] = {}
+    theirs: set[int] = {makerfs}
+    for d in os.listdir("/proc"):
+        if not d.isdigit():
+            continue
+        pid = int(d)
+        try:
+            parents[pid] = int(Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[1])
+            env = Path(f"/proc/{pid}/environ").read_bytes()
+        except OSError:
+            continue
+        if any(v.startswith(mark) for v in env.split(b"\0")):
+            theirs.add(pid)
+    # (and what those started, and so on)
+    grew = True
+    while grew:
+        grew = False
+        for pid, parent in parents.items():
+            if parent in theirs and pid not in theirs:
+                theirs.add(pid)
+                grew = True
+    return {pid: s for pid in theirs if (s := started(pid)) is not None}
+
+
+def left(seen: dict[int, str]) -> dict[int, str]:
+    """those of `seen` still there (the same process, not a new one with
+    its pid), but for what's exited and is only waiting to be reaped"""
+    return {pid: s for pid, s in seen.items() if started(pid) == s and state(pid) != "Z"}
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
+                                 argument_default=argparse.SUPPRESS)
+    ap.add_argument("--timeout", type=float, help="stop it at once after this many seconds (0: wait)")
+    ap.add_argument("workspace", nargs="?")
+    # (its settings: schema/formats.scala's Mstop)
+    a = mconfig.load(ap, "mstop", mformats.Mstop.from_json)
+
+    given = Path(a.workspace) / "mount" if a.workspace else None
+    if given is None:
+        found = mounts()
+        if len(found) != 1:
+            print(f"mstop: {len(found)} makerfs mounted{': ' if found else ''}"
+                  f"{', '.join(map(str, found))}; which?" if found else "mstop: no makerfs mounted", file=sys.stderr)
+            return 2
+        given = found[0]
+    mount = given.resolve()
+    if mount not in mounts():
+        print(f"mstop: {mount} isn't a makerfs mount", file=sys.stderr)
+        return 2
+    totals, making = status(mount)
+    # (a makerfs from before mstop doesn't say, and SIGUSR1 would kill it
+    # outright, killing what it's making)
+    if "pid" not in totals or "store" not in totals:
+        print(f"mstop: the makerfs at {mount} is older than mstop: it can only be stopped at once (^C)",
+              file=sys.stderr)
+        return 2
+    pid, store = int(str(totals["pid"])), str(totals["store"])
+    seen = processes(pid, store)
+    print(f"mstop: makerfs {pid} at {mount}: {making} being made, {threads(pid)} threads, "
+          f"{plural(len(seen) - 1, 'process', 'processes')} of its own")
+
+    # (^C, from now on: the first, while makerfs waits for what's being
+    # made, stops it at once, as --timeout does, and what's after goes on;
+    # another, or one once it's stopping at once or gone, leaves)
+    asked: list[int] = []
+    stopping = False
+
+    def interrupt(*_: object) -> None:
+        if stopping or asked:
+            # (a second before the first was acted on: it's still stopped)
+            if not stopping and started(pid) == seen[pid]:
+                os.kill(pid, signal.SIGTERM)
+            print(f"{chr(10) if drawn else ''}mstop: ^C: not waiting any longer"
+                  f"{f' (makerfs {pid} is still stopping)' if started(pid) == seen[pid] else ''}")
+            sys.exit(130)
+        asked.append(1)
+
+    signal.signal(signal.SIGINT, interrupt)
+
+    # 1: no new requests
+    os.kill(pid, signal.SIGUSR1)
+    print("mstop: refusing new requests; waiting for what's being made")
+
+    # 2: until it's made, and makerfs is gone
+    start = time.monotonic()
+    last: tuple[int, int] | None = None
+    forced = False
+    # (on a terminal, a line redrawn as the time goes; else, as in a log, a
+    # line when what's being made changes)
+    tty = sys.stdout.isatty()
+    # (whether that line's still open: ended before anything else is said)
+    drawn = False
+
+    def clock() -> str:
+        """the seconds left before it's stopped at once (--timeout), down
+        to 0; else, the seconds since"""
+        took = time.monotonic() - start
+        if a.timeout and not forced:
+            return f"{max(a.timeout - took, 0):.0f}s left"
+        return f"{took:.0f}s"
+
+    while started(pid) == seen[pid] and state(pid) != "Z":
+        # (and what's started meanwhile: what's still being made runs more)
+        seen.update(processes(pid, store))
+        try:
+            _, making = status(mount)
+        except OSError:
+            # (unmounted: saving, and stopping)
+            making = 0
+        shown = (making, int(time.monotonic() - start) if tty else 0)
+        if shown != last:
+            line = f"mstop: {making} being made ({clock()})"
+            print(f"\r\x1b[K{line}" if tty else line, end="" if tty else "\n", flush=True)
+            drawn = tty
+            last = shown
+        late = bool(a.timeout) and time.monotonic() - start > a.timeout
+        if (late or asked) and not forced:
+            why = "^C" if asked else f"not stopped after {a.timeout:g}s"
+            print(f"{chr(10) if drawn else ''}mstop: {why}: stopping it at once "
+                  "(what's being made is kept as not made)")
+            os.kill(pid, signal.SIGTERM)
+            forced = stopping = True
+            drawn = False
+            last = None
+        time.sleep(0.5)
+    print(f"{chr(10) if drawn else ''}mstop: makerfs exited ({time.monotonic() - start:.1f}s)")
+    # (gone: a ^C now only leaves)
+    stopping = True
+
+    # 3: is everything gone? (a moment for what makerfs killed as it went,
+    # and the makers' process, which ends when makerfs does)
+    for _ in range(20):
+        if not left(seen):
+            break
+        time.sleep(0.5)
+    still = left(seen)
+    ok = True
+    if state(pid) == "Z":
+        print(f"mstop: makerfs {pid} has exited, but its parent hasn't reaped it yet")
+    for p in sorted(still):
+        print(f"mstop: still running: {p} ({threads(p)} threads, state {state(p)}): {command(p)[:120]}")
+        ok = False
+    if mount in mounts():
+        print(f"mstop: {mount} is still mounted")
+        ok = False
+    if ok:
+        print(f"mstop: all gone: makerfs and its threads, and {plural(len(seen) - 1, 'process', 'processes')} "
+              "of its own; unmounted")
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        # (before makerfs was asked anything: nothing's been done)
+        print("\nmstop: ^C: nothing done", file=sys.stderr)
+        sys.exit(130)

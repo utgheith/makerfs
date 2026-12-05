@@ -1,0 +1,372 @@
+#!/usr/bin/env -S python3 -P
+"""msetup [OPTIONS] [--account NAME=REPO[#BRANCH]]...: sets a machine up for
+makerfs, as README.md's "To keep a mount up for good" says, as root. It can
+be run again: what's there already is left as it is (but for a pull and a
+build), so it's also how a machine's makerfs is upgraded.
+
+  1. The packages makerfs needs (git, python3, fuse3, cargo, make), if they're
+     missing (apt).
+  2. The makerfs account, its home a ZFS dataset, POOL/MACHINE/makerfs at
+     /home/makerfs, and /opt/makerfs, its; as makerfs, its checkout of
+     the makerfs repository (--makerfs), pulled, built and installed in
+     /opt/makerfs (make install): makerfs and its tools, and the unit and
+     env file every account's service runs.
+  3. Each --account NAME: its home, POOL/MACHINE/NAME at /home/NAME, and
+     its workspace, POOL/MACHINE/NAME/workspace; snapshots delegated to it
+     (zfs allow); lingering, so its services start at boot; its workspace
+     out of updatedb's reach. As NAME: an ssh key, made if it has none;
+     REPO (at BRANCH) cloned to ~/BASENAME, its tree, or pulled; its env
+     file, if it has none, set for that tree; the shared unit, linked.
+     And with --start, its makerfs enabled and started, if it isn't
+     running (a running one is restarted by hand, as an upgrade's is:
+     systemctl --user -M NAME@ restart makerfs).
+
+What it can't do is said at the end: a key a server has to take (the
+account's public key is printed, to be added there; then run it again),
+and what an account's tree needs that isn't in its repository (a
+grader's config.json, its dropbox).
+
+  --makerfs REPO[#BRANCH]  the makerfs repository (default: the origin of
+                           the checkout this is in, at its branch)
+  --account NAME=REPO[#BRANCH]
+                           an account with a mount, over REPO's tree;
+                           again for more
+  --pool POOL              the ZFS pool (msetup.toml has each default)
+  --machine MACHINE        the machine's name (default its short host name)
+  --start                  enable and start each account's makerfs
+  --dry-run                say what would be done, and do nothing (as
+                           root, to see what's there: without, what's
+                           in a home it can't read looks missing)
+
+Exits 0 if all of it's done, 1 if something's left to do by hand, 2 if
+it couldn't go on.
+"""
+
+import argparse
+import os
+import pwd
+import shlex
+import shutil
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+# (mconfig.py, beside this: python3 -P doesn't look there itself)
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import mconfig  # noqa: E402
+import mformats  # noqa: E402
+
+HERE = Path(__file__).resolve().parent.parent
+OPT = Path("/opt/makerfs")
+# (where make install puts them)
+UNIT = OPT / "lib/systemd/user/makerfs.service"
+ENV = OPT / "share/makerfs/makerfs.env"
+PACKAGES = {"git": "git", "python3": "python3", "fusermount3": "fuse3", "cargo": "cargo", "make": "make"}
+# (what each account may do to its own datasets without root; on Linux,
+# what unmounts, as rollback, still needs root)
+ALLOWED = "snapshot,hold,release,send,diff,userprop,compression"
+# (a host key is taken the first time it's seen)
+GIT_SSH = "ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new"
+
+dry = False
+todo: list[str] = []
+
+
+def home_of(user: str) -> str:
+    """`user`'s home (one that's only to be made, with --dry-run: where
+    it would be)"""
+    try:
+        return pwd.getpwnam(user).pw_dir
+    except KeyError:
+        return f"/home/{user}"
+
+
+def say(msg: str) -> None:
+    print(f"msetup: {msg}", flush=True)
+
+
+def run(*args: str, user: str | None = None, cwd: Path | None = None, check: bool = True,
+        quiet: bool = False) -> subprocess.CompletedProcess[str]:
+    """runs `args`, as `user` (with their home and PATH, ~/.cargo/bin in
+    it) if given; with --dry-run, only says so"""
+    argv = list(args)
+    if user is not None:
+        home = home_of(user)
+        path = f"{home}/.cargo/bin:/usr/local/bin:/usr/bin:/bin"
+        argv = ["runuser", "-u", user, "--", "env", f"HOME={home}", f"USER={user}", f"PATH={path}",
+                f"GIT_SSH_COMMAND={GIT_SSH}", *argv]
+    shown = " ".join(shlex.quote(a) for a in args) + (f"   (as {user})" if user else "")
+    if dry:
+        say(f"would run: {shown}")
+        return subprocess.CompletedProcess(argv, 0, "", "")
+    if not quiet:
+        say(f"running: {shown}")
+    r = subprocess.run(argv, cwd=cwd, text=True, stdout=subprocess.PIPE if quiet else None,
+                       stderr=subprocess.PIPE if quiet else None)
+    if check and r.returncode != 0:
+        say(f"failed (exit {r.returncode}): {shown}")
+        if quiet and r.stderr:
+            sys.stderr.write(r.stderr)
+        sys.exit(2)
+    return r
+
+
+def probe(*args: str, user: str | None = None) -> bool:
+    """whether `args` succeeds (run even with --dry-run: it only looks)"""
+    argv = list(args)
+    if user is not None:
+        home = home_of(user)
+        argv = ["runuser", "-u", user, "--", "env", f"HOME={home}", f"GIT_SSH_COMMAND={GIT_SSH}", *argv]
+    return subprocess.run(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+
+
+def repo(spec: str) -> tuple[str, str | None]:
+    """REPO[#BRANCH], split"""
+    url, _, branch = spec.partition("#")
+    return url, branch or None
+
+
+def packages() -> None:
+    missing = sorted({p for cmd, p in PACKAGES.items() if shutil.which(cmd) is None})
+    if missing:
+        run("apt-get", "install", "-y", *missing)
+
+
+def dataset(name: str, mountpoint: Path | None) -> None:
+    """the dataset `name` (its parents too), at `mountpoint` if given"""
+    if probe("zfs", "list", "-H", name):
+        return
+    run("zfs", "create", "-p", *(["-o", f"mountpoint={mountpoint}"] if mountpoint else []), name)
+
+
+def account(name: str, home: Path) -> None:
+    """the account `name`, its home `home` (a dataset's, made already),
+    with a group of its own"""
+    try:
+        pwd.getpwnam(name)
+        return
+    except KeyError:
+        pass
+    run("useradd", "-d", str(home), "-s", "/bin/bash", "-U", name)
+    run("cp", "-rT", "/etc/skel", str(home))
+    run("chown", "-R", f"{name}:{name}", str(home))
+
+
+def clone(user: str, spec: str, dest: Path) -> bool:
+    """`spec` (REPO[#BRANCH]) at `dest`, as `user`: cloned, or pulled;
+    false if the server wouldn't have it (its key not taken, say)"""
+    url, branch = repo(spec)
+    if (dest / ".git").is_dir():
+        run("git", "-C", str(dest), "pull", "--ff-only", "-q", user=user)
+        return True
+    if not dry and not probe("git", "ls-remote", url, user=user):
+        return False
+    run("git", "clone", "-q", *(["-b", branch] if branch else []), url, str(dest), user=user)
+    return True
+
+
+def key(user: str, home: Path) -> str:
+    """`user`'s ssh public key, made if they have none (no passphrase:
+    nothing's there to type it)"""
+    k = home / ".ssh" / "id_ed25519"
+    have = next((p for p in (home / ".ssh" / "id_ed25519.pub", home / ".ssh" / "id_rsa.pub") if p.exists()), None)
+    if have is None:
+        run("mkdir", "-p", "-m", "700", str(home / ".ssh"), user=user)
+        run("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", f"{user}@{socket.gethostname()}", "-f", str(k),
+            user=user)
+        have = k.with_suffix(".pub")
+    return have.read_text().strip() if have.exists() else "(made with --dry-run: not yet)"
+
+
+def makerfs(spec: str, base: str) -> None:
+    """the makerfs account, its checkout, built, and the shared install"""
+    home = Path("/home/makerfs")
+    dataset(f"{base}/makerfs", home)
+    account("makerfs", home)
+    if not OPT.is_dir():
+        run("install", "-d", "-o", "makerfs", "-g", "makerfs", "-m", "755", str(OPT))
+    checkout = home / "makerfs"
+    if not clone("makerfs", spec, checkout):
+        todo.append(f"makerfs can't read {repo(spec)[0]}: give it a key the server takes "
+                    f"({key('makerfs', home)}), or use an https URL")
+        return
+    run("make", "-s", "install", f"PREFIX={OPT}", user="makerfs", cwd=checkout)
+
+
+def unprune(workspace: Path) -> None:
+    """`workspace` out of updatedb's reach (a program that lists the mount
+    makes what it lists)"""
+    conf = Path("/etc/updatedb.conf")
+    if not conf.exists():
+        return
+    lines = conf.read_text().splitlines()
+    for i, line in enumerate(lines):
+        if line.startswith("PRUNEPATHS="):
+            paths = line.split("=", 1)[1].strip().strip('"').split()
+            if str(workspace) in paths:
+                return
+            lines[i] = 'PRUNEPATHS="' + " ".join(paths + [str(workspace)]) + '"'
+            if dry:
+                say(f"would add {workspace} to PRUNEPATHS in {conf}")
+            else:
+                say(f"adding {workspace} to PRUNEPATHS in {conf}")
+                conf.write_text("\n".join(lines) + "\n")
+            return
+    todo.append(f"{conf} has no PRUNEPATHS: add {workspace} to it")
+
+
+def manager(name: str) -> None:
+    """`name`'s systemd user manager, running (lingering starts it)"""
+    if dry:
+        return
+    uid = pwd.getpwnam(name).pw_uid
+    for _ in range(30):
+        if probe("systemctl", "is-active", "-q", f"user@{uid}.service"):
+            return
+        time.sleep(1)
+    say(f"{name}'s systemd user manager isn't running")
+    sys.exit(2)
+
+
+def mount_account(name: str, spec: str, base: str, start: bool) -> None:
+    home = Path("/home") / name
+    dataset(f"{base}/{name}", home)
+    account(name, home)
+    workspace = home / "workspace"
+    dataset(f"{base}/{name}/workspace", None)
+    if not dry and workspace.owner() != name:
+        run("chown", f"{name}:{name}", str(workspace))
+    run("zfs", "allow", "-u", name, ALLOWED, f"{base}/{name}", quiet=True)
+    if not probe("sh", "-c", f"loginctl show-user {name} -p Linger 2>/dev/null | grep -qx Linger=yes"):
+        run("loginctl", "enable-linger", name)
+    unprune(workspace)
+
+    url, _ = repo(spec)
+    tree = home / Path(url.rstrip("/")).name.removesuffix(".git")
+    public = key(name, home)
+    if not clone(name, spec, tree):
+        todo.append(f"{name} can't read {url}: add its key to the server (as a deploy key, say), "
+                    f"and run msetup again:\n    {public}")
+        return
+    # (the workspace's tree: a link to the checkout)
+    link = workspace / "tree"
+    if not link.is_symlink() or Path(os.readlink(link)) != tree:
+        if link.is_symlink():
+            run("rm", str(link), user=name)
+        if os.path.lexists(link):
+            todo.append(f"{link} is there, and isn't a link to {tree}: see to it")
+        else:
+            run("ln", "-s", str(tree), str(link), user=name)
+    env = home / ".config/makerfs/makerfs.env"
+    if not env.exists():
+        run("install", "-D", "-m", "644", str(ENV), str(env), user=name)
+        values = {"WORKSPACE": workspace}
+        script = "; ".join(f"s|^{k}=.*|{k}={v}|" for k, v in values.items())
+        run("sed", "-i", script, str(env), user=name)
+    manager(name)
+    unit = home / ".config/systemd/user/makerfs.service"
+    # (linked again if it's to another: an older install's, say)
+    if not unit.is_symlink() or Path(os.readlink(unit)) != UNIT:
+        enabled = probe("systemctl", "--user", "-M", f"{name}@", "is-enabled", "-q", "makerfs")
+        if unit.is_symlink():
+            run("systemctl", "--user", "-M", f"{name}@", "disable", "makerfs")
+            run("rm", str(unit), user=name)
+        run("systemctl", "--user", "-M", f"{name}@", "link", str(UNIT))
+        if enabled:
+            run("systemctl", "--user", "-M", f"{name}@", "enable", "makerfs")
+    run("systemctl", "--user", "-M", f"{name}@", "daemon-reload")
+    if probe("systemctl", "--user", "-M", f"{name}@", "is-active", "-q", "makerfs"):
+        say(f"{name}'s makerfs is running: restart it to run what's installed "
+            f"(systemctl --user -M {name}@ restart makerfs)")
+    elif not start:
+        todo.append(f"{name}'s makerfs isn't started: once its tree has what it needs (see below), "
+                    f"systemctl --user -M {name}@ enable --now makerfs")
+    else:
+        run("systemctl", "--user", "-M", f"{name}@", "enable", "--now", "makerfs")
+        status = workspace / "mount" / ".status"
+        for _ in range(60):
+            if dry or os.path.exists(status):
+                break
+            time.sleep(1)
+        else:
+            todo.append(f"{name}'s makerfs started, but isn't mounted: "
+                        f"journalctl --user -M {name}@ -u makerfs")
+    if (tree / "(maker)").is_dir() and (tree / ".gitignore").exists():
+        # (what its repository says it leaves out, as a grader's config.json)
+        ignored = [line for line in (tree / ".gitignore").read_text().splitlines()
+                   if line.startswith("/") and not (tree / line[1:]).exists()]
+        for line in ignored:
+            todo.append(f"{name}'s tree has no {line[1:]} (its .gitignore leaves it out): "
+                        f"copy it in, if it needs it ({tree}{line})")
+
+
+def umask() -> None:
+    """a warning, if new files are readable by others: login.defs's
+    USERGROUPS_ENAB relaxes the group's bits for accounts with a group of
+    their own"""
+    defs = Path("/etc/login.defs")
+    if not defs.exists():
+        return
+    words = dict(line.split(None, 1) for line in defs.read_text().splitlines()
+                 if line.strip() and not line.startswith("#") and len(line.split(None, 1)) == 2)
+    mask = int(words.get("UMASK", "022").split()[0], 8)
+    if not mask & 0o004:
+        todo.append(f"/etc/login.defs's UMASK ({mask:03o}) lets others read new files (a config.json's "
+                    f"secrets): set it to 007 or 077")
+
+
+def main() -> int:
+    global dry
+    ap = argparse.ArgumentParser(description="sets a machine up for makerfs",
+                                 argument_default=argparse.SUPPRESS)
+    ap.add_argument("--makerfs", metavar="REPO[#BRANCH]")
+    ap.add_argument("--account", action="append", metavar="NAME=REPO[#BRANCH]")
+    ap.add_argument("--pool")
+    ap.add_argument("--machine", help="(\"\": its short host name)")
+    ap.add_argument("--start", action="store_true")
+    ap.add_argument("--dry-run", action="store_true")
+    # (its settings: schema/formats.scala's Msetup)
+    a = mconfig.load(ap, "msetup", mformats.Msetup.from_json, required=("pool",))
+    a.machine = a.machine or socket.gethostname().split(".")[0]
+    dry = a.dry_run
+    if os.geteuid() != 0 and not dry:
+        say("run it as root (sudo), or with --dry-run")
+        return 2
+    accounts = []
+    for spec in a.account:
+        name, eq, r = spec.partition("=")
+        if not eq or not name or not r or name == "makerfs":
+            say(f"--account {spec}: not NAME=REPO[#BRANCH] (and not makerfs's)")
+            return 2
+        accounts.append((name, r))
+    spec = a.makerfs
+    if not spec:
+        url = subprocess.run(["git", "-C", str(HERE), "remote", "get-url", "origin"], text=True,
+                             stdout=subprocess.PIPE).stdout.strip()
+        branch = subprocess.run(["git", "-C", str(HERE), "branch", "--show-current"], text=True,
+                                stdout=subprocess.PIPE).stdout.strip()
+        if not url:
+            say("no --makerfs, and this checkout has no origin")
+            return 2
+        spec = f"{url}#{branch}" if branch else url
+    base = f"{a.pool}/{a.machine}"
+    say(f"makerfs from {spec}; datasets under {base}")
+
+    packages()
+    makerfs(spec, base)
+    for name, r in accounts:
+        mount_account(name, r, base, a.start)
+    umask()
+    if todo:
+        say("left to do by hand:")
+        for t in todo:
+            print(f"  - {t}")
+        return 1
+    say("done")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

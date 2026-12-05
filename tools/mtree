@@ -1,0 +1,323 @@
+#!/usr/bin/env -S python3 -P
+"""mtree [-L N] [-d] [-s] WORKSPACE [PATH]: what's in a workspace's store, as tree draws it.
+
+A line per product, under its directory as it is in the mount (from its
+top: grader/courses/...), with its status: made, failed, not made, or
+absent (made as "no such name"). Only PATH and what's below it, if given.
+It reads the store's units files (WORKSPACE/store/units/), so it makes nothing, and
+works while makerfs runs (they're at most a second old) or not. A product that's a directory
+is one line: what's in it is its maker's, not the store's units.
+
+At the end, what's in the store that no product is: directories no unit
+refers to (left by a crash, to be removed at the next mount), each
+unit's last production's log (production_logs/PATH.log), and what's set aside to be
+deleted (trash/) or being made (tmp/).
+
+  -L N  only N levels below the top (deeper, a directory is one line:
+        how many products are in it)
+  -d    directories only (with how many products are in each)
+  -s    sizes, on disk, as du counts them: a product's, and each
+        directory's, all that's below it (reads every product: slow, on a
+        big store)
+"""
+
+import argparse
+import json
+import os
+import re
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+
+# (mconfig.py, beside this: python3 -P doesn't look there itself)
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import mconfig  # noqa: E402
+import mformats  # noqa: E402
+import mformats  # noqa: E402
+
+# (as mtop's: on a terminal)
+RED, DIM, BLUE, PLAIN = "\x1b[31m", "\x1b[2m", "\x1b[1;34m", "\x1b[0m"
+
+
+@dataclass
+class Node:
+    """a directory, or a product, or both (a product with more below it)"""
+    children: dict[str, "Node"] = field(default_factory=dict)
+    # the product, if it is one: its status, and its directory in the store
+    status: str | None = None
+    dir: str | None = None
+    # its size, and what's below it, with -s; how many products are below
+    size: int = 0
+    products: int = 0
+
+
+def unesc(s: str) -> str:
+    return s.replace("%0A", "\n").replace("%09", "\t").replace("%25", "%")
+
+
+def status(code: str, version: str) -> str:
+    """D, F or M, as persist.rs's record_text writes them, in words"""
+    if code == "D":
+        return "made" if version != "0" else "absent"
+    return {"F": "failed", "M": "not made"}.get(code, code)
+
+
+def file_units(store: Path) -> list[tuple[str, str]]:
+    """each directory's units' text: its units/DIR/(units) file (see
+    filestore.rs)"""
+    root, found = store / "units", []
+    for at, _, files in os.walk(root):
+        if "(units)" in files:
+            d = os.path.relpath(at, root)
+            found.append(("" if d == "." else d, (Path(at) / "(units)").read_text(errors="surrogateescape")))
+    return found
+
+
+def lines_of(found: list[tuple[str, str]]) -> list[str]:
+    """each unit's line, in the one-line form persist.rs's record_text has,
+    from each directory's units' text, each read numbered by its unit"""
+
+    def esc(s: str) -> str:
+        return s.replace("%", "%25").replace("\t", "%09").replace("\n", "%0A")
+
+    def join(d: str, n: str) -> str:
+        return f"{d}/{n}" if d else n
+
+    def label(t: str) -> str:
+        return unesc(t.replace("%2C", ",").replace("%40", "@"))
+
+    units: list[tuple[list[str], str]] = []
+    number: dict[str, int] = {}
+    for d, text in found:
+        for line in text.splitlines():
+            f = line.split("\t")
+            if len(f) != 7:
+                continue
+            name, kind, version, status, pd, fp, reads = unesc(f[0]), *f[1:]
+            tag, a, b = {
+                "product": ("c", d, name), "list": ("l", d, ""), "instances": ("n", d, ""),
+                "mkdir": ("m", d, ""), "source": ("s", join(d, name.removesuffix(" (source)")), ""),
+                "clock": ("k", name.removeprefix("(clock ").removesuffix(")"), ""),
+                "version": ("v", d, ""),
+            }.get(kind, ("", "", ""))
+            if not tag:
+                continue
+            code = {"done": "D", "failed": "F"}.get(status, "M")
+            number[join(d, name)] = len(units)
+            units.append((["u", tag, esc(a), esc(b), version, code, pd, fp], reads))
+    out = []
+    for fields, reads in units:
+        deps = []
+        for r in (x for x in reads.split(",") if x):
+            who, _, version = r.rpartition("@")
+            if label(who) in number:
+                deps.append(f"{number[label(who)]}:{version}")
+        out.append("\t".join([*fields, ",".join(deps)]))
+    return out
+
+
+def unit_lines(store: Path) -> list[str]:
+    """each unit's line, from the store's units files (see filestore.rs);
+    the store's a workspace's (WORKSPACE/store, beside WORKSPACE/store.json,
+    of version 2: an older makerfs's isn't one this reads; its format,
+    schema/formats.scala's Store, read by what's generated from that)"""
+    ws = store.parent
+    try:
+        major = mformats.Store.from_json(json.loads((ws / "store.json").read_text())).version[0]
+    except (OSError, ValueError):
+        major = None
+    if major != 2 or not (store / "units" / "(state)").exists():
+        sys.exit(f"{Path(sys.argv[0]).name}: {ws} isn't a makerfs workspace this reads"
+                 " (no store.json of version 2, or no state yet)")
+    return lines_of(file_units(store))
+
+
+def load(store: Path) -> tuple[Node, set[str], int]:
+    """every product in the snapshot, as a tree; the directories the
+    snapshot's units refer to (lists' too); how many units"""
+    root = Node()
+    used: set[str] = set()
+    n = 0
+    for line in unit_lines(store):
+        f = line.split("\t")
+        if len(f) != 9:
+            continue
+        n += 1
+        _, tag, a, b, version, code, d, _, _ = f
+        # (a product at its path: its root, the rest its path; see
+        # filestore.rs's ROOTS)
+        if d in ("products", "inner"):
+            d = "/".join(x for x in (d, unesc(a)) if x)
+        elif d == "lists":
+            d = "/".join(x for x in ("lists", unesc(a), {"l": "(list)", "n": "(instances)", "v": "(version)"}[tag]) if x)
+        if d != "-":
+            used.add(d)
+        if tag != "c":
+            continue
+        node = root
+        for name in [p for p in f"{unesc(a)}/{unesc(b)}".split("/") if p]:
+            node = node.children.setdefault(name, Node())
+        # (at its path, its own; else its directory, which is its own)
+        at = f"{d}/{unesc(b)}" if d.split("/")[0] in ("products", "inner") else d
+        node.status, node.dir = status(code, version), None if d == "-" else at
+    return root, used, n
+
+
+def du(p: Path) -> int:
+    """the bytes `p` takes on disk, and all below it (as du: blocks, links
+    not followed)"""
+    try:
+        st = p.lstat()
+    except OSError:
+        return 0
+    total = st.st_blocks * 512
+    if p.is_dir() and not p.is_symlink():
+        try:
+            with os.scandir(p) as it:
+                for e in it:
+                    total += du(Path(e.path))
+        except OSError:
+            pass
+    return total
+
+
+def tally(node: Node, store: Path, sizes: bool) -> None:
+    """`node`'s count of products, and size, from what's below it"""
+    for c in node.children.values():
+        tally(c, store, sizes)
+    node.products = sum(c.products for c in node.children.values()) + (node.status is not None)
+    if sizes:
+        own = du(store / node.dir) if node.dir else 0
+        node.size = own + sum(c.size for c in node.children.values())
+
+
+def natural(name: str) -> list[tuple[int, int | str]]:
+    """`name`, to sort by: its numbers by value (p2 before p10), as tree -v"""
+    return [(0, int(t)) if t.isdigit() else (1, t) for t in re.split(r"(\d+)", name) if t]
+
+
+def human(n: int) -> str:
+    """as tree -h does: 4.0K, 1.2M"""
+    for unit in "BKMGT":
+        if n < 1024 or unit == "T":
+            return f"{n}{unit}" if unit == "B" else f"{n:.1f}{unit}"
+        n /= 1024  # type: ignore[assignment]
+    return str(n)
+
+
+class Printer:
+    def __init__(self, depth: int | None, dirs: bool, sizes: bool, color: bool) -> None:
+        self.depth, self.dirs, self.sizes, self.color = depth, dirs, sizes, color
+        self.ndirs = self.nproducts = 0
+
+    def paint(self, text: str, how: str) -> str:
+        return f"{how}{text}{PLAIN}" if self.color else text
+
+    def describe(self, name: str, node: Node, cut: bool) -> str:
+        """`name`, and what it is: its status, and with -s its size; a
+        directory, how many products are below it, if they're not drawn"""
+        size = f"[{human(node.size):>6}]  " if self.sizes else ""
+        if node.children or node.status is None:
+            text = size + self.paint(name + "/", BLUE)
+            if node.status is not None:
+                text += f"  {self.word(node.status)}"
+            if cut or self.dirs:
+                text += f"  ({node.products} product{'' if node.products == 1 else 's'})"
+            return text
+        return f"{size}{name}  {self.word(node.status)}"
+
+    def word(self, s: str) -> str:
+        return self.paint(s, RED if s == "failed" else DIM if s in ("not made", "absent") else "")
+
+    def draw(self, node: Node, prefix: str, level: int) -> None:
+        items = sorted(node.children.items(), key=lambda kv: natural(kv[0]))
+        if self.dirs:
+            items = [(n, c) for n, c in items if c.children or c.status is None]
+        for i, (name, c) in enumerate(items):
+            last = i == len(items) - 1
+            cut = self.depth is not None and level >= self.depth and bool(c.children)
+            print(prefix + ("└── " if last else "├── ") + self.describe(name, c, cut))
+            if c.children or c.status is None:
+                self.ndirs += 1
+            if c.status is not None:
+                self.nproducts += 1
+            if c.children and not cut:
+                self.draw(c, prefix + ("    " if last else "│   "), level + 1)
+            elif cut:
+                self.nproducts += c.products - (c.status is not None)
+
+
+def leftovers(store: Path, used: set[str], units: int, sizes: bool) -> list[str]:
+    """what's in the store that isn't a product of the snapshot's"""
+    orphans, errs, err_bytes = [], 0, 0
+    try:
+        entries = list(os.scandir(store))
+    except OSError:
+        return []
+    for e in entries:
+        rest = e.name[1:] if e.name.startswith("u") else ""
+        parts = rest.split(".")
+        if rest and all(p.isdigit() for p in parts):
+            if e.is_dir(follow_symlinks=False) and e.name not in used:
+                orphans.append(e.name)
+        elif re.fullmatch(r"e[0-9a-f]{16}\.err|u[0-9]+\.err", e.name):
+            errs += 1
+            err_bytes += du(Path(e.path)) if sizes else 0
+    # (and at their paths, under production_logs/)
+    for top, _, files in os.walk(store / "production_logs"):
+        for f in files:
+            errs += 1
+            err_bytes += du(Path(top) / f) if sizes else 0
+    out = []
+
+    def size(p: Path) -> str:
+        return f", {human(du(p))}" if sizes else ""
+
+    if orphans:
+        total = f", {human(sum(du(store / o) for o in orphans))}" if sizes else ""
+        out.append(f"{len(orphans)} director{'y' if len(orphans) == 1 else 'ies'} no unit refers to{total} "
+                   "(removed at the next mount)")
+    out.append(f"{errs} production logs (production_logs/){f', {human(err_bytes)}' if sizes else ''}, of {units} units")
+    for d in ("trash", "tmp"):
+        if (store / d).is_dir():
+            n = len(os.listdir(store / d))
+            if n:
+                out.append(f"{d}/: {n} entr{'y' if n == 1 else 'ies'}{size(store / d)}")
+    return out
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="what's in a makerfs store, as tree draws it",
+                                 argument_default=argparse.SUPPRESS)
+    ap.add_argument("workspace", nargs="?")
+    ap.add_argument("path", nargs="?")
+    ap.add_argument("-L", type=int, metavar="N", dest="depth", help="only N levels (0: all)")
+    ap.add_argument("-d", action="store_true", dest="dirs", help="directories only")
+    ap.add_argument("-s", action="store_true", dest="sizes", help="sizes, on disk")
+    # (its settings: schema/formats.scala's Mtree)
+    a = mconfig.load(ap, "mtree", mformats.Mtree.from_json, required=("workspace",))
+    store = Path(a.workspace) / "store"
+    root, used, units = load(store)
+    top = root
+    for name in [p for p in a.path.split("/") if p]:
+        if name not in top.children:
+            sys.exit(f"mtree: no product is at or below {a.path} (a path from the mount's top: grader/...)")
+        top = top.children[name]
+    tally(top, store, a.sizes)
+    p = Printer(a.depth or None, a.dirs, a.sizes, sys.stdout.isatty())
+    print(p.describe(a.path.strip("/") or ".", top, False) if a.path else
+          (f"[{human(top.size):>6}]  ." if a.sizes else "."))
+    p.draw(top, "", 1)
+    # (all of PATH's products, drawn or not: as -d and -L leave them out)
+    print(f"\n{p.ndirs} director{'y' if p.ndirs == 1 else 'ies'}, {top.products} product{'' if top.products == 1 else 's'}")
+    if not a.path:
+        for line in leftovers(store, used, units, a.sizes):
+            print(line)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except BrokenPipeError:
+        # (as head cuts it short)
+        sys.exit(0)

@@ -1,0 +1,93 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$comment": "generated from schema/formats.scala by schema/generate.scala (make schema): don't edit",
+  "title": "Mpod",
+  "description": "mpod's settings: every one, with its default (mpod has none of its own). Over them, in order: ./local.toml's [mpod] table, the environment's mpod.KEY=VALUE, and the command line (see tools/mconfig.py). \"\" is a setting not set. Relative paths are from where mpod is run.",
+  "type": "object",
+  "properties": {
+    "image": {
+      "type": "string",
+      "description": "What to run in: an image, published or local (--image); one of it and dockerfile is required.",
+      "default": ""
+    },
+    "dockerfile": {
+      "type": "string",
+      "description": "Or what to run in, made from a Dockerfile (DOCKERFILE on the command line, without an image).",
+      "default": ""
+    },
+    "pull": {
+      "type": "boolean",
+      "description": "Pull the image, even if it's here: a newer :latest (--pull).",
+      "default": false
+    },
+    "script": {
+      "type": "string",
+      "description": "The script run in the mount (required; SCRIPT on the command line). (The tree makerfs mounts is the workspace's: WORKSPACE/tree, the tree or a link to it.)",
+      "default": ""
+    },
+    "args": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "The script's arguments (ARG... on the command line, after SCRIPT; the command line's DOCKERFILE SCRIPT ARG... are all or none).",
+      "default": []
+    },
+    "workspace": {
+      "type": "string",
+      "description": "The workspace: the store, the logs, and the mount. On ZFS, the file system it's on is snapshotted before each run (--workspace).",
+      "default": "workspace"
+    },
+    "keep": {
+      "type": "integer",
+      "description": "Of mpod's snapshots, keep the newest this many (--keep); with keep-days's, the rest are destroyed (none taken by hand).",
+      "default": 20
+    },
+    "keep-days": {
+      "type": "integer",
+      "description": "Of mpod's snapshots, keep the newest of each of the last this many days, UTC (--keep-days).",
+      "default": 7
+    },
+    "memory": {
+      "type": "string",
+      "description": "The most memory the container may use, as podman takes it (\"40g\"); \"\": three quarters of the machine's (--memory).",
+      "default": ""
+    },
+    "timeout": {
+      "type": "number",
+      "description": "Once the script ends, stop makerfs at once if it hasn't stopped after this many seconds; 0: wait for it (--timeout).",
+      "default": 0.0
+    },
+    "share": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Host directories or files shared, read-only: HOST, or HOST:PATH (where it is in the container; --share, again for each).",
+      "default": []
+    },
+    "path": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Directories first on PATH, for makerfs and all it runs: a toolchain of the host's, shared with share (--path, again for each).",
+      "default": []
+    }
+  },
+  "required": [
+    "image",
+    "dockerfile",
+    "pull",
+    "script",
+    "args",
+    "workspace",
+    "keep",
+    "keep-days",
+    "memory",
+    "timeout",
+    "share",
+    "path"
+  ],
+  "additionalProperties": false
+}

@@ -1,0 +1,22 @@
+# generated from schema/formats.scala by schema/generate.scala (make schema): don't edit
+#
+# mtree's settings: every one, with its default (mtree has none of its own).
+# Over them, in order: ./local.toml's [mtree] table, the environment's
+# mtree.KEY=VALUE, and the command line (see tools/mconfig.py). "" is a
+# setting not set. Relative paths are from where mtree is run. On the
+# command line: WORKSPACE [PATH].
+
+# The workspace (WORKSPACE).
+workspace = "workspace"
+
+# The path in its store to draw; "": all of it (PATH).
+path = ""
+
+# Only this many levels; 0: all of them (-L).
+depth = 0
+
+# Directories only (-d).
+dirs = false
+
+# Sizes, on disk (-s).
+sizes = false

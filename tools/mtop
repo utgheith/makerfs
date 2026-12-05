@@ -1,0 +1,249 @@
+#!/usr/bin/env -S python3 -P
+"""mtop [--once] [-n SECS] [WORKSPACE]: like top, but what makerfs is making.
+
+A line per production at work, those whose maker has said something
+first, and the longest first: how long it's worked (not counting when it
+was blocked), its transaction, how many requests wait on it, and then
+its maker's description of it, if it has one (req.describe), alone, in
+a color of its own; else
+the last line its maker said (if it's said one, in color) and its path,
+the parts of it that are a template's instances (a student, a commit, a
+test) in color. A line too wide for the window is shortened as
+far as it needs to be: first its hex strings (commits, hashes), to their
+first 6 characters, then its other parts, the tree's own names, to their
+first (but for the last); then it's cut. The blocked ones
+(waiting on another production, or for a turn at something: hardware
+threads, a limit) are only counted, at the top. Read from WORKSPACE/mount/.status,
+which makerfs writes when it's read.
+
+And at the top, the hit ratio: of the products asked for, how many were
+there already, and how many had to be made; in this burst of work (or the
+last: a burst ends when nothing's asked for or being made for 5 seconds),
+and since it was mounted. A product counts once a burst.
+
+  --once   print it once (no screen redrawn)
+  -n SECS  how often to redraw (mtop.toml has each default)
+"""
+
+import argparse
+import json
+import re
+import shutil
+import signal
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+
+# (mconfig.py, beside this: python3 -P doesn't look there itself)
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import mconfig  # noqa: E402
+import mformats  # noqa: E402
+
+
+def snapshot(mount: Path) -> tuple[dict[str, int], list[dict[str, object]]]:
+    """what was asked for, counted, and what's being made: a dict per
+    production (see makerfs's status_text)"""
+    totals, *made = (json.loads(line) for line in (mount / ".status").read_text().splitlines())
+    return totals, made
+
+
+def ratio(hits: int, made: int) -> str:
+    """97.0% (324 found, 10 made)"""
+    percent = f"{100 * hits / (hits + made):.1f}%" if hits + made else "-"
+    return f"{percent} ({hits} found, {made} made)"
+
+
+def duration(secs: float) -> str:
+    """12.3s, 4m05s, 1h02m"""
+    if secs < 60:
+        return f"{secs:.1f}s"
+    if secs < 3600:
+        return f"{int(secs // 60)}m{int(secs % 60):02d}s"
+    return f"{int(secs // 3600)}h{int(secs % 3600 // 60):02d}m"
+
+
+# a template's name, as makerfs has them (see template_var in src/fs.rs)
+TEMPLATE = re.compile(r"<[a-z][a-z0-9_]*>")
+# (an instance's color, what a maker said's, a description's, and back)
+SHOWN, SAID, ABOUT, PLAIN = "\x1b[1;36m", "\x1b[1;33m", "\x1b[1;32m", "\x1b[0m"
+SAD, HAPPY = "\x1b[1;31m", "\x1b[1;32m"
+# a hex string (a commit, a hash): long, with a letter in it (not a number)
+HEX = re.compile(r"(?=[0-9]*[a-f])[0-9a-f]{7,}")
+# a part of a name: its text, whether it's an instance, and whether it's a
+# name (not a slash, nor " (its list)")
+type Part = tuple[str, bool, bool]
+
+
+class Templates:
+    """which parts of a name, in the tree, are instances of a template:
+    each directory's template found once"""
+
+    def __init__(self, tree: Path | None) -> None:
+        self.tree = tree
+        self.found: dict[Path, str | None] = {}
+
+    def template(self, d: Path) -> str | None:
+        if d not in self.found:
+            try:
+                self.found[d] = next((e.name for e in d.iterdir() if TEMPLATE.fullmatch(e.name) and e.is_dir()), None)
+            except OSError:
+                self.found[d] = None
+        return self.found[d]
+
+    def parts(self, name: str) -> list[Part]:
+        """`name`'s parts, its names and the slashes between them, and
+        whether each is an instance: in the tree, by its own name, it isn't;
+        else, if the directory has a template, it's one of its instances;
+        else, it's what a maker made, and so is what's below"""
+        out: list[Part] = []
+        # (a directory's list: "DIR/ (its list)")
+        name, sep, rest = name.partition(" (")
+        d = self.tree
+        names = name.split("/")
+        for i, p in enumerate(names):
+            if i:
+                out.append(("/", False, False))
+            if not p:
+                continue
+            shown = False
+            if d is not None and (d / p).is_dir():
+                d = d / p
+            elif d is not None and (t := self.template(d)) is not None:
+                d = d / t
+                shown = True
+            else:
+                d = None
+            out.append((p, shown, True))
+        if sep:
+            out.append((sep + rest, False, False))
+        return out
+
+
+def shortened(parts: list[Part], step: int) -> list[Part]:
+    """`parts`, shortened by `step`: 0 not at all; 1 its hex strings to
+    their first 6 characters; 2 also its names that aren't instances to
+    their first, but for the last name"""
+    last = max((i for i, (_, _, name) in enumerate(parts) if name), default=-1)
+    out: list[Part] = []
+    for i, (text, shown, name) in enumerate(parts):
+        if name and step >= 1:
+            text = HEX.sub(lambda m: m.group()[:6] + "..", text)
+        if name and step >= 2 and not shown and i != last and len(text) > 3:
+            text = text[0] + ".."
+        out.append((text, shown, name))
+    return out
+
+
+def fit(head: str, said: str, parts: list[Part], width: int, color: bool) -> str:
+    """`head`, what was `said` (in color) and then `parts`, as a line:
+    shortened as far as it needs to be to fit in `width` (see shortened),
+    and then cut (colors don't count)"""
+    for step in range(3):
+        short = shortened(parts, step)
+        if len(head) + len(said) + sum(len(t) for t, _, _ in short) <= width:
+            break
+    said_shown = said[:max(width - len(head), 0)]
+    # (the message in color, not the ": " after it)
+    message = said_shown.removesuffix(": ")
+    out = [head[:width], f"{SAID}{message}{PLAIN}{said_shown[len(message):]}" if color and message else said_shown]
+    left = width - len(head) - len(said_shown)
+    for text, shown, _ in short:
+        text = text[:max(left, 0)]
+        left -= len(text)
+        out.append(f"{SHOWN}{text}{PLAIN}" if shown and color and text else text)
+    return "".join(out)
+
+
+def screen(mount: Path, width: int, height: int, color: bool, templates: Templates) -> list[str]:
+    """the lines to show, at most `height`, each at most `width` wide"""
+    totals, made = snapshot(mount)
+    # (a makerfs from before it said where its tree is: no colors)
+    if templates.tree is None and totals.get("tree"):
+        templates.tree = Path(str(totals["tree"]))
+    rows = [r for r in made if r["working"]]
+    # (what's said something first: what it said says what it's doing)
+    rows.sort(key=lambda r: (not r["said"], -float(str(r["worked"]))))
+    requests = sum(int(str(r["waiters"])) for r in made)
+    lines = [
+        f"mtop {mount}  {datetime.now():%H:%M:%S}  {len(rows)} working, {len(made) - len(rows)} blocked; "
+        f"{requests} requests waiting",
+        f"hits {ratio(totals['hits'], totals['made'])}; since mounted {ratio(totals['all_hits'], totals['all_made'])}",
+    ]
+    # (what makers said of what they made, since mounted: only of those
+    # whose makers say, req.happy and req.sad; the latest sad ones, and why)
+    happy, sad = int(str(totals.get("happy") or 0)), int(str(totals.get("sad") or 0))
+    sads: list[str] = []
+    moods = ""
+    if happy or sad:
+        moods = f"happy {happy}, sad {sad} (as their makers say, of what's made since mounted)"[:width]
+        latest = totals.get("sad_latest")
+        listed: list[dict[str, object]] = latest if isinstance(latest, list) else []
+        for x in reversed(listed):
+            why = f": {x['why']}" if x.get("why") else ""
+            sads.append(f"  sad: {x['what']}{why}"[:width])
+    lines = [line[:width] for line in lines]
+    # (colored once cut: the color's codes take no room. The counts: happy
+    # green, sad red)
+    if moods and color:
+        moods = moods.replace(f"happy {happy}", f"{HAPPY}happy {happy}{PLAIN}", 1)
+        moods = moods.replace(f"sad {sad}", f"{SAD}sad {sad}{PLAIN}", 1)
+    lines += [moods] if moods else []
+    lines += [f"{SAD}{x}{PLAIN}" if color else x for x in sads]
+    lines.append(f"{'TIME':>7} {'TX':>7} {'WAITERS':>7}  LAST SAID: WHAT"[:width])
+    shown = []
+    for r in rows:
+        head = f"{duration(float(str(r['worked']))):>7} {r['tx']:>7} {r['waiters']:>7}  "
+        # (a description: in place of what its maker said and its path, in
+        # a color of its own, cut if need be)
+        if about := str(r.get("about") or "")[:max(width - len(head), 0)]:
+            shown.append(head[:width] + (f"{ABOUT}{about}{PLAIN}" if color else about))
+            continue
+        said = f"{r['said']}: " if r["said"] else ""
+        shown.append(fit(head, said, templates.parts(str(r["what"])), width, color))
+    if len(lines) + len(shown) > height:
+        more = len(lines) + len(shown) - height + 1
+        shown = shown[:max(height - len(lines) - 1, 0)] + [f"... and {more} more"[:width]]
+    return lines + shown
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="like top, but what makerfs is making",
+                                 argument_default=argparse.SUPPRESS)
+    ap.add_argument("workspace", nargs="?", help="(its mount, WORKSPACE/mount, is watched)")
+    ap.add_argument("--once", action="store_true", help="print it once")
+    ap.add_argument("-n", type=float, metavar="SECS", help="how often to redraw")
+    # (its settings: schema/formats.scala's Mtop)
+    a = mconfig.load(ap, "mtop", mformats.Mtop.from_json, required=("workspace",))
+    mount = Path(a.workspace) / "mount"
+    if not (mount / ".status").exists():
+        sys.exit(f"mtop: {mount} isn't a makerfs mount (no .status)")
+    color = sys.stdout.isatty()
+    templates = Templates(None)
+    if a.once:
+        print("\n".join(screen(mount, 10_000, 10_000, color, templates)))
+        return
+    # (killed, as ^C: the terminal given back, its cursor too, as below)
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, lambda *_: sys.exit(0))
+    # (the terminal's other screen, as top's: what was there comes back)
+    sys.stdout.write("\x1b[?1049h\x1b[?25l")
+    try:
+        while True:
+            size = shutil.get_terminal_size()
+            try:
+                lines = screen(mount, size.columns, size.lines, color, templates)
+            except OSError as e:
+                lines = [f"mtop {mount}: {e}"]
+            sys.stdout.write("\x1b[H\x1b[J" + "\n".join(lines))
+            sys.stdout.flush()
+            time.sleep(a.n)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        sys.stdout.write("\x1b[?25h\x1b[?1049l")
+        sys.stdout.flush()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,21 @@
+# generated from schema/formats.scala by schema/generate.scala (make schema): don't edit
+#
+# mrmdir's settings: every one, with its default (mrmdir has none of its
+# own). Over them, in order: ./local.toml's [mrmdir] table, the
+# environment's mrmdir.KEY=VALUE, and the command line (see
+# tools/mconfig.py). Relative paths are from where mrmdir is run.
+
+# The directories to remove (required). On the command line: DIR...
+dir = []
+
+# How many processes remove at once (-j; 0: one to each core). Past 8 or
+# so they mostly wait on each other (in the kernel; ZFS's), so more slows it.
+jobs = 8
+
+# What it's doing, as top shows it (-v).
+verbose = false
+
+# Roll a ZFS file system back to its @empty snapshot (to empty it in an
+# instant) even if that destroys snapshots newer than it, mpod's say
+# (--drop-snapshots).
+drop-snapshots = false

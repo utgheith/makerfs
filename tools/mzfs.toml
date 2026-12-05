@@ -1,0 +1,18 @@
+# generated from schema/formats.scala by schema/generate.scala (make schema): don't edit
+#
+# mzfs's settings: every one, with its default (mzfs has none of its own).
+# Over them, in order: ./local.toml's [mzfs] table, the environment's
+# mzfs.KEY=VALUE, and the command line (see tools/mconfig.py). "" is a
+# setting not set. Relative paths are from where mzfs is run. On the
+# command line: DATASET [MOUNTPOINT [OWNER]].
+
+# The ZFS file system to make, and its parents if they're missing
+# (required; DATASET).
+dataset = ""
+
+# Where it's mounted; "": ZFS's own, /POOL/... (MOUNTPOINT).
+mountpoint = ""
+
+# Who owns it, and its snapshots; "": the user logged in, the one who ran
+# sudo if it's run by sudo (OWNER).
+owner = ""

@@ -1,0 +1,15 @@
+{
+    // makerfs's workspace (its default mount is workspace/NAME, NAME being
+    // the tree's), wherever makerfs was run: listing the mount, as the
+    // explorer, the file watcher or a search would, makes what it lists
+    "files.exclude": {
+        "**/workspace": true
+    },
+    "files.watcherExclude": {
+        "**/workspace/**": true,
+        "**/target/**": true
+    },
+    "search.exclude": {
+        "**/workspace": true
+    }
+}

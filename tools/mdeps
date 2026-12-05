@@ -1,0 +1,305 @@
+#!/usr/bin/env -S python3 -P
+"""mdeps [--up] [--depth N] [--all] WORKSPACE PATH: what PATH was made from.
+
+Prints, as a tree, the reads makerfs recorded: what PATH's production read,
+what each of those read, and so on down to the sources (files people write,
+clocks, directories made with mkdir). PATH is in the mount, from its top
+(grader/courses/...); one inside a product is that product's. It reads
+the store's units files only (WORKSPACE/store/units/), so it makes nothing, and
+works while makerfs runs (they're at most a second old) or not.
+
+A line is what was read, and:
+  !        it's out of date: it, or something below it, changed since what's
+           above it was made (it's checked, and made again if need be, when
+           it's next read)
+  (not made), (failed)
+  (above)  its reads are printed already
+Lists ("list"), a template's instances ("instances") and the ones made with
+mkdir ("made with mkdir") are read too, and each production's maker's version
+(DIR/(maker) "version N", or "version: its files", if its maker says none:
+see makerfs.Maker.version). Reads alike but for one name are one
+line, NAME as *, with one's reads below it (one that's out of date, if any
+is). Left out: looking up a directory, and looking for a file where a
+product is.
+
+  --up       the other way: what read PATH, and what read that
+  --depth N  how many levels (-1: all; mdeps.toml has each default)
+  --all      every read, on a line of its own
+"""
+
+import argparse
+import json
+import os
+import re
+import sys
+from collections import defaultdict
+from dataclasses import dataclass, field
+from pathlib import Path
+
+# (mconfig.py, beside this: python3 -P doesn't look there itself)
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import mconfig  # noqa: E402
+import mformats  # noqa: E402
+
+# this many alike are one line (if it's their last name they differ in:
+# more, as a maker's products are different things)
+MANY, MANY_LAST = 3, 8
+
+
+@dataclass
+class Unit:
+    tag: str
+    path: str
+    version: int
+    status: str
+    # what it read: (the unit, the version it had)
+    deps: list[tuple[int, int]] = field(default_factory=list)
+    # a source's fingerprint: d, a directory; a, nothing there
+    fp: str = "-"
+
+
+def unesc(s: str) -> str:
+    return s.replace("%0A", "\n").replace("%09", "\t").replace("%25", "%")
+
+
+def join(d: str, n: str) -> str:
+    return f"{d}/{n}" if d else n
+
+
+def file_units(store: Path) -> list[tuple[str, str]]:
+    """each directory's units' text: its units/DIR/(units) file (see
+    filestore.rs)"""
+    root, found = store / "units", []
+    for at, _, files in os.walk(root):
+        if "(units)" in files:
+            d = os.path.relpath(at, root)
+            found.append(("" if d == "." else d, (Path(at) / "(units)").read_text(errors="surrogateescape")))
+    return found
+
+
+def lines_of(found: list[tuple[str, str]]) -> list[str]:
+    """each unit's line, in the one-line form persist.rs's record_text has,
+    from each directory's units' text, each read numbered by its unit"""
+
+    def esc(s: str) -> str:
+        return s.replace("%", "%25").replace("\t", "%09").replace("\n", "%0A")
+
+    def join(d: str, n: str) -> str:
+        return f"{d}/{n}" if d else n
+
+    def label(t: str) -> str:
+        return unesc(t.replace("%2C", ",").replace("%40", "@"))
+
+    units: list[tuple[list[str], str]] = []
+    number: dict[str, int] = {}
+    for d, text in found:
+        for line in text.splitlines():
+            f = line.split("\t")
+            if len(f) != 7:
+                continue
+            name, kind, version, status, pd, fp, reads = unesc(f[0]), *f[1:]
+            tag, a, b = {
+                "product": ("c", d, name), "list": ("l", d, ""), "instances": ("n", d, ""),
+                "mkdir": ("m", d, ""), "source": ("s", join(d, name.removesuffix(" (source)")), ""),
+                "clock": ("k", name.removeprefix("(clock ").removesuffix(")"), ""),
+                "version": ("v", d, ""),
+            }.get(kind, ("", "", ""))
+            if not tag:
+                continue
+            code = {"done": "D", "failed": "F"}.get(status, "M")
+            number[join(d, name)] = len(units)
+            units.append((["u", tag, esc(a), esc(b), version, code, pd, fp], reads))
+    out = []
+    for fields, reads in units:
+        deps = []
+        for r in (x for x in reads.split(",") if x):
+            who, _, version = r.rpartition("@")
+            if label(who) in number:
+                deps.append(f"{number[label(who)]}:{version}")
+        out.append("\t".join([*fields, ",".join(deps)]))
+    return out
+
+
+def unit_lines(store: Path) -> list[str]:
+    """each unit's line, from the store's units files (see filestore.rs);
+    the store's a workspace's (WORKSPACE/store, beside WORKSPACE/store.json,
+    of version 2: an older makerfs's isn't one this reads; its format,
+    schema/formats.scala's Store, read by what's generated from that)"""
+    ws = store.parent
+    try:
+        major = mformats.Store.from_json(json.loads((ws / "store.json").read_text())).version[0]
+    except (OSError, ValueError):
+        major = None
+    if major != 2 or not (store / "units" / "(state)").exists():
+        sys.exit(f"{Path(sys.argv[0]).name}: {ws} isn't a makerfs workspace this reads"
+                 " (no store.json of version 2, or no state yet)")
+    return lines_of(file_units(store))
+
+
+def load(store: Path) -> list[Unit]:
+    """every unit in the store (see persist.rs's record_text), in order"""
+    units = []
+    for line in unit_lines(store):
+        f = line.split("\t")
+        _, tag, a, b, version, status, _, fp, deps = f
+        path = {"c": lambda: join(unesc(a), unesc(b)), "k": lambda: f".clock/{unesc(a)}",
+                "v": lambda: join(unesc(a), "(maker)")}.get(tag, lambda: unesc(a))()
+        read = [(int(u), int(v)) for u, v in (d.split(":") for d in deps.split(",") if d)]
+        units.append(Unit(tag, path, int(version), status, read, fp))
+    return units
+
+
+def find(units: list[Unit], path: str) -> int:
+    """the unit PATH is, or is in (a maker directory is its list)"""
+    for tag in "ln":
+        for i, u in enumerate(units):
+            if u.tag == tag and u.path == path:
+                return i
+    # (a product over a source at its path, as a lookup recorded one, the
+    # tree's, where it is: whichever comes first)
+    at = {u.path: i for i, u in enumerate(units) if u.tag in "sk"}
+    at.update({u.path: i for i, u in enumerate(units) if u.tag == "c"})
+    p = path
+    while p:
+        if p in at:
+            return at[p]
+        p = p.rpartition("/")[0]
+    sys.exit(f"mdeps: nothing was recorded of {path}: it's not been read, or isn't a path from the mount's top")
+
+
+def alike(paths: list[str]) -> list[list[int]]:
+    """`paths`, by number, in groups alike but for one name (see MANY)"""
+    groups: list[list[int]] = []
+    left = set(range(len(paths)))
+    while left:
+        by: dict[str, list[int]] = defaultdict(list)
+        for i in left:
+            names = paths[i].split("/")
+            for k in range(len(names)):
+                by["/".join([*names[:k], "*", *names[k + 1:]])].append(i)
+        big = [g for s, g in by.items() if len(g) >= (MANY_LAST if s.endswith("*") else MANY)]
+        group = max(big, key=lambda g: (len(g), -min(g)), default=[])
+        if not group:
+            groups += [[i] for i in left]
+            break
+        groups.append(sorted(group))
+        left -= set(group)
+    return sorted(groups, key=lambda g: g[0])
+
+
+def star(paths: list[str]) -> str:
+    """the one path they all are, with * where they differ"""
+    return "/".join(a[0] if len(set(a)) == 1 else "*" for a in zip(*(p.split("/") for p in paths)))
+
+
+KINDS = {"l": " list", "n": " instances", "m": " made with mkdir"}
+# (the store: a maker's version, as it said it, is its product's)
+STORE = Path(".")
+
+
+def version_said(path: str) -> str:
+    """what the maker at `path` (DIR/(maker)) said its version is"""
+    d = path.removesuffix("(maker)").rstrip("/")
+    try:
+        said = (STORE / "lists" / d / "(version)" / ".list").read_text().strip()
+    except OSError:
+        return " version"
+    return " version: its files" if said.startswith("files ") else f" version {said}"
+
+
+def short(path: str) -> str:
+    """`path`, its commit ids shortened"""
+    return re.sub(r"\b([0-9a-f]{10})[0-9a-f]{30}\b", r"\1", path)
+
+
+class Printer:
+    def __init__(self, units: list[Unit], up: bool, depth: int, every: bool) -> None:
+        self.units, self.up, self.depth, self.every = units, up, depth, every
+        self.readers: dict[int, list[tuple[int, int]]] = defaultdict(list)
+        if up:
+            for i, u in enumerate(units):
+                for d, v in u.deps:
+                    self.readers[d].append((i, v))
+        self.printed: set[int] = set()
+        # (the products' and lists' paths, and the directories they're in)
+        self.computed = {"/".join(names[:k]) for u in units if u.tag in "cln"
+                         for names in [u.path.split("/")] for k in range(1, len(names) + 1)}
+        self.fresh_of: dict[int, bool] = {}
+
+    def fresh(self, i: int) -> bool:
+        """whether it's made, of what there is now (as far as the snapshot
+        says: a source edited since makerfs stopped isn't known)"""
+        if i not in self.fresh_of:
+            u = self.units[i]
+            self.fresh_of[i] = False  # (a cycle isn't)
+            self.fresh_of[i] = u.tag in "smk" or u.status in "DF" and all(
+                self.units[d].version == v and self.fresh(d) for d, v in u.deps)
+        return self.fresh_of[i]
+
+    def dull(self, i: int) -> bool:
+        """whether reading it is only looking up a name on the way"""
+        u = self.units[i]
+        return u.tag == "s" and (u.fp == "d" or u.fp == "a" and (u.path in self.computed or "<" in u.path))
+
+    def line(self, ids: list[int], stale: bool) -> str:
+        us = [self.units[i] for i in ids]
+        name = star([short(u.path) for u in us]) if len(us) > 1 else short(us[0].path)
+        said = version_said(us[0].path) if us[0].tag == "v" else KINDS.get(us[0].tag, "")
+        if us[0].tag == "s" and all(u.fp == "a" for u in us):
+            said += " (not there)"
+        # (a source's status says if it's there; a failure's a product's)
+        for status, word in (("M", "not made"), ("F", "failed")):
+            n = sum(u.status == status and u.tag in "clnv" for u in us)
+            if n:
+                said += f" ({word})" if n == len(us) else f" ({n} {word})"
+        return f"{'! ' if stale else ''}{name or '(top)'}{said}{f'  x{len(us)}' if len(us) > 1 else ''}"
+
+    def show(self, i: int, prefix: str = "", level: int = 0) -> None:
+        if level == self.depth:
+            return
+        self.printed.add(i)
+        near = self.readers[i] if self.up else self.units[i].deps
+        near = sorted({d: v for d, v in near if self.every or not self.dull(d)}.items(), key=lambda d: self.units[d[0]].path)
+        # (alike only with its own kind)
+        groups: list[list[tuple[int, int]]] = []
+        for tag in "clnvsmk":
+            of = [d for d in near if self.units[d[0]].tag == tag]
+            split = [[k] for k in range(len(of))] if self.every else alike([short(self.units[d].path) for d, _ in of])
+            groups += [[of[k] for k in g] for g in split]
+        for k, g in enumerate(groups):
+            last = k == len(groups) - 1
+            ids = [d for d, _ in g]
+            old = [d for d, v in g if not self.fresh(d) or self.units[i if self.up else d].version != v]
+            first = (old or ids)[0]
+            more = self.readers[first] if self.up else self.units[first].deps
+            above = first in self.printed and bool(more)
+            print(f"{prefix}{'└── ' if last else '├── '}{self.line(ids, bool(old))}{'  (above)' if above else ''}")
+            if not above:
+                self.show(first, prefix + ("    " if last else "│   "), level + 1)
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="what a path in a makerfs mount was made from",
+                                 argument_default=argparse.SUPPRESS)
+    ap.add_argument("workspace", nargs="?")
+    ap.add_argument("path", nargs="?")
+    ap.add_argument("--up", action="store_true", help="what read it, instead")
+    ap.add_argument("--depth", type=int, metavar="N", help="how many levels (-1: all)")
+    ap.add_argument("--all", action="store_true", help="every read, on a line of its own")
+    # (its settings: schema/formats.scala's Mdeps)
+    a = mconfig.load(ap, "mdeps", mformats.Mdeps.from_json, required=("workspace", "path"))
+    store = Path(a.workspace) / "store"
+    sys.setrecursionlimit(100_000)
+    global STORE
+    STORE = store
+    units = load(store)
+    top = find(units, a.path.strip("/"))
+    p = Printer(units, a.up, a.depth, a.all)
+    print(p.line([top], not p.fresh(top)))
+    p.show(top)
+
+
+try:
+    main()
+except BrokenPipeError:
+    sys.stderr.close()

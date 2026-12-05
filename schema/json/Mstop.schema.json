@@ -1,0 +1,24 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$comment": "generated from schema/formats.scala by schema/generate.scala (make schema): don't edit",
+  "title": "Mstop",
+  "description": "mstop's settings: every one, with its default (mstop has none of its own). Over them, in order: ./local.toml's [mstop] table, the environment's mstop.KEY=VALUE, and the command line (see tools/mconfig.py). \"\" is a setting not set. Relative paths are from where mstop is run.",
+  "type": "object",
+  "properties": {
+    "workspace": {
+      "type": "string",
+      "description": "The workspace whose makerfs to stop; \"\": the only makerfs mounted (WORKSPACE on the command line).",
+      "default": ""
+    },
+    "timeout": {
+      "type": "number",
+      "description": "If it hasn't stopped after this many seconds, stop it at once (what's still being made is killed, to be made at the next run); 0: wait (--timeout).",
+      "default": 0.0
+    }
+  },
+  "required": [
+    "workspace",
+    "timeout"
+  ],
+  "additionalProperties": false
+}

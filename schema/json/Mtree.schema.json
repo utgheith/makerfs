@@ -1,0 +1,42 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$comment": "generated from schema/formats.scala by schema/generate.scala (make schema): don't edit",
+  "title": "Mtree",
+  "description": "mtree's settings: every one, with its default (mtree has none of its own). Over them, in order: ./local.toml's [mtree] table, the environment's mtree.KEY=VALUE, and the command line (see tools/mconfig.py). \"\" is a setting not set. Relative paths are from where mtree is run. On the command line: WORKSPACE [PATH].",
+  "type": "object",
+  "properties": {
+    "workspace": {
+      "type": "string",
+      "description": "The workspace (WORKSPACE).",
+      "default": "workspace"
+    },
+    "path": {
+      "type": "string",
+      "description": "The path in its store to draw; \"\": all of it (PATH).",
+      "default": ""
+    },
+    "depth": {
+      "type": "integer",
+      "description": "Only this many levels; 0: all of them (-L).",
+      "default": 0
+    },
+    "dirs": {
+      "type": "boolean",
+      "description": "Directories only (-d).",
+      "default": false
+    },
+    "sizes": {
+      "type": "boolean",
+      "description": "Sizes, on disk (-s).",
+      "default": false
+    }
+  },
+  "required": [
+    "workspace",
+    "path",
+    "depth",
+    "dirs",
+    "sizes"
+  ],
+  "additionalProperties": false
+}

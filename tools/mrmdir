@@ -1,0 +1,431 @@
+#!/usr/bin/env -S python3 -P
+"""mrmdir [-j N] [-v] [--drop-snapshots] DIR...: removes each DIR and all
+in it, as rm -rf does, but faster: many at once; or, a ZFS file system's
+top, in an instant.
+
+rm -rf, and find -delete, remove one file at a time. An unlink is mostly
+the kernel's and the file system's work (ZFS's, say), and the machine has
+many cores: in N processes at once (-j), it's several times faster, as
+long as there are many directories. In one directory, the kernel takes
+its unlinks one at a time, whoever asks: a big one's split among the
+processes all the same, which helps a little.
+
+How: DIR's top levels are read here, until there are enough directories
+for the processes (or nothing more to read), and their files handed out
+in batches; then each directory at the bottom of that is removed whole
+by a process (rm -rf's way, its files unlinked by the directory's open
+descriptor: no path looked up again), as many at once as there are
+processes, each taking the next as it's done; then the levels read here
+are removed, the deepest first.
+
+What it doesn't do, as rm -rf --one-file-system: go into another file
+system mounted below DIR (a makerfs mount in a workspace, say): it's
+left, said, and so is what it's in; and follow a symbolic link: the link
+is removed, not what it points to. What can't be removed is said, and the
+rest removed all the same; the exit is 1 then. A DIR not there is no
+error (as rm -f).
+
+DIR, a file system's mount point, is emptied, and left. If it's a ZFS
+file system's with a snapshot DATASET@empty (as mzfs makes it), it's
+rolled back to that (zfs rollback: as long as it takes whatever's in it;
+ZFS frees the space after, in the background), and what @empty has (a
+new workspace's store.json, as mzfs makes it) is removed after. But not if a rollback
+would destroy a snapshot newer than @empty (as mpod's, of a workspace,
+are: kept for what's removed by mistake, as this may be), unless
+--drop-snapshots; nor if another file system is mounted below DIR (a
+makerfs mount: it would be left over nothing). Then it's removed file by
+file, as any other, and why's said.
+
+With -v, what it's doing, as top shows it, redrawn as it goes: how many
+files and directories each process has removed, and where it is, and
+the rates; and at the end, all it removed, how fast, and what it
+couldn't (said at the end, not over the screen). Not on a terminal, a
+line a second instead.
+
+Its settings: mrmdir.toml beside it, then ./local.toml's [mrmdir], then
+mrmdir.KEY in the environment, then the command line (see mconfig.py).
+"""
+
+import argparse
+import ctypes
+import multiprocessing
+import multiprocessing.sharedctypes
+import os
+import shutil
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+from typing import IO, Any
+
+# (mconfig.py, beside this: python3 -P doesn't look there itself)
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import mconfig  # noqa: E402
+import mformats  # noqa: E402
+
+# a big directory's files, handed out this many to a process at a time
+BATCH = 2000
+# (enough directories to hand out: this many to each process, so one
+# that's bigger than the rest isn't left to the last)
+SPREAD = 4
+OPEN = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+# the file system DIR's on (set before the processes start: theirs too)
+dev = 0
+
+# (-v) what each process has done, shared: a slot each, the last the main
+# process's: files, directories and errors (COUNTS to a slot), and the
+# directory it's in (WHERE bytes to a slot); each writes only its own
+COUNTS = 3
+WHERE = 512
+counts: Any = None
+where: Any = None
+slot = 0
+# (-v: where what's said goes until the end, not over the screen)
+log: IO[str] = sys.stderr
+
+
+def said(what: str, why: str) -> int:
+    print(f"mrmdir: {what}: {why}", file=log)
+    if counts is not None:
+        counts[slot * COUNTS + 2] += 1
+    return 1
+
+
+def at(path: str) -> None:
+    if where is not None:
+        b = os.fsencode(path)[-(WHERE - 1):]
+        where[slot * WHERE:slot * WHERE + len(b) + 1] = b + b"\0"
+
+
+def numbered(next_slot: Any) -> None:
+    """(a process's start: its slot)"""
+    global slot
+    with next_slot.get_lock():
+        slot = next_slot.value
+        next_slot.value += 1
+
+
+def listing(fd: int, path: str) -> tuple[list[str], list[str], int]:
+    """(files, subdirectories, errors) of the directory open as fd; a
+    symbolic link's a file here (unlinked, not followed)"""
+    files: list[str] = []
+    dirs: list[str] = []
+    try:
+        with os.scandir(fd) as it:
+            for e in it:
+                # (d_type: no stat)
+                (dirs if e.is_dir(follow_symlinks=False) else files).append(e.name)
+    except OSError as e:
+        return files, dirs, said(path, str(e.strerror))
+    return files, dirs, 0
+
+
+def opened(parent: int | None, name: str, path: str) -> tuple[int | None, int]:
+    """(name, opened, if it's on DIR's file system; errors)"""
+    try:
+        fd = os.open(name, OPEN, dir_fd=parent)
+    except OSError as e:
+        return None, said(path, str(e.strerror))
+    if os.fstat(fd).st_dev != dev:
+        os.close(fd)
+        return None, said(path, "another file system, mounted here: left")
+    return fd, 0
+
+
+def unlink(fd: int, path: str, names: list[str]) -> int:
+    errors = 0
+    for name in names:
+        try:
+            os.unlink(name, dir_fd=fd)
+            if counts is not None:
+                counts[slot * COUNTS] += 1
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            errors += said(f"{path}/{name}", str(e.strerror))
+    return errors
+
+
+def tree(parent: int, name: str, path: str) -> int:
+    """name, in parent, and all in it, removed (rm -rf's way); errors"""
+    fd, errors = opened(parent, name, path)
+    if fd is None:
+        return errors
+    at(path)
+    try:
+        files, dirs, errors = listing(fd, path)
+        errors += unlink(fd, path, files)
+        for d in dirs:
+            errors += tree(fd, d, f"{path}/{d}")
+    finally:
+        os.close(fd)
+    try:
+        os.rmdir(name, dir_fd=parent)
+        if counts is not None:
+            counts[slot * COUNTS + 1] += 1
+    except OSError as e:
+        errors += said(path, str(e.strerror))
+    return errors
+
+
+def work(item: tuple[str, str, list[str]]) -> int:
+    """a process's: ("tree", DIR, [NAME]), DIR/NAME and all in it; or
+    ("files", DIR, NAMES), those of DIR's files"""
+    kind, path, names = item
+    try:
+        fd = os.open(path, OPEN)
+    except OSError as e:
+        return said(path, str(e.strerror))
+    try:
+        if kind == "tree":
+            return tree(fd, names[0], f"{path}/{names[0]}")
+        at(path)
+        return unlink(fd, path, names)
+    finally:
+        os.close(fd)
+        at("")  # (idle, till the next)
+
+
+class Progress:
+    """(-v) what's being done, redrawn every half second, as top does (on
+    a terminal; else a line a second)"""
+
+    def __init__(self, top: str, jobs: int) -> None:
+        self.top, self.jobs = top, jobs
+        self.stage = "reading the top levels"
+        self.parts, self.done = 0, 0
+        self.start = time.monotonic()
+        self.screen = sys.stdout.isatty()
+        self.stop = threading.Event()
+        self.thread = threading.Thread(target=self.run, daemon=True)
+        self.last = (self.start, 0)
+
+    def __enter__(self) -> "Progress":
+        if self.screen:
+            # (the terminal's other screen, as top's: what was there comes back)
+            sys.stdout.write("\x1b[?1049h\x1b[?25l")
+        self.thread.start()
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.stop.set()
+        self.thread.join()
+        if self.screen:
+            sys.stdout.write("\x1b[?25h\x1b[?1049l")
+            sys.stdout.flush()
+
+    def totals(self) -> tuple[int, int, int]:
+        files, dirs, errors = (sum(counts[i * COUNTS + k] for i in range(self.jobs + 1)) for k in range(3))
+        return files, dirs, errors
+
+    def summary(self) -> str:
+        files, dirs, errors = self.totals()
+        took = time.monotonic() - self.start
+        return (f"mrmdir: {self.top}: {files:,} files and {dirs:,} directories removed in {took:.1f}s "
+                f"({files / max(took, 1e-9):,.0f} files/s)" + (f"; {errors:,} couldn't be, as said above" if errors else ""))
+
+    def lines(self, width: int, height: int) -> list[str]:
+        now = time.monotonic()
+        files, dirs, errors = self.totals()
+        then, before = self.last
+        self.last = (now, files)
+        took = now - self.start
+        lines = [f"mrmdir {self.top}   {took:.1f}s   {self.stage}",
+                 f"removed: {files:,} files, {dirs:,} directories   now {(files - before) / max(now - then, 1e-9):,.0f}"
+                 f" files/s, all along {files / max(took, 1e-9):,.0f}   errors: {errors:,}",
+                 f"parts handed out: {self.done:,} of {self.parts:,} done", "",
+                 f"{'#':>4} {'files':>11} {'dirs':>8} {'errors':>6}  in"]
+        for i in [*range(self.jobs), self.jobs]:
+            c = counts[i * COUNTS:i * COUNTS + COUNTS]
+            w = bytes(where[i * WHERE:(i + 1) * WHERE]).split(b"\0", 1)[0]
+            lines.append(f"{'main' if i == self.jobs else i + 1:>4} {c[0]:>11,} {c[1]:>8,} {c[2]:>6,}  "
+                         f"{os.fsdecode(w)}")
+        return [line[:width] for line in lines[:height]]
+
+    def run(self) -> None:
+        while not self.stop.wait(0.5 if self.screen else 1.0):
+            if self.screen:
+                size = shutil.get_terminal_size()
+                sys.stdout.write("\x1b[H\x1b[J" + "\n".join(self.lines(size.columns, size.lines - 1)))
+            else:
+                files, dirs, errors = self.totals()
+                sys.stdout.write(f"{time.monotonic() - self.start:.0f}s {files:,} files {dirs:,} directories "
+                                 f"{errors:,} errors; parts {self.done:,}/{self.parts:,}\n")
+            sys.stdout.flush()
+
+
+def remove(top: str, jobs: int, progress: Progress | None = None, keep: bool = False) -> int:
+    """top, and all in it (with keep, all in it but top itself); errors"""
+    # (the levels read here, in the order read, and what's handed out)
+    read: list[str] = []
+    items: list[tuple[str, str, list[str]]] = []
+    errors = 0
+    frontier = [top]
+    while frontier and len(frontier) < SPREAD * jobs:
+        below: list[str] = []
+        for path in frontier:
+            at(path)
+            fd, e = opened(None, path, path)
+            errors += e
+            if fd is None:
+                continue
+            try:
+                files, dirs, e = listing(fd, path)
+            finally:
+                os.close(fd)
+            errors += e
+            read.append(path)
+            items += [("files", path, files[i:i + BATCH]) for i in range(0, len(files), BATCH)]
+            below += [f"{path}/{d}" for d in dirs]
+        frontier = below
+    items += [("tree", os.path.dirname(p), [os.path.basename(p)]) for p in frontier]
+    # (the biggest batches first, so none's left to the end alone)
+    items.sort(key=lambda i: i[0] != "files")
+    if progress:
+        progress.stage, progress.parts = f"removing, in {min(jobs, len(items))} processes", len(items)
+    if items:
+        # (fork: the processes have dev, counts and log, and start at once)
+        ctx = multiprocessing.get_context("fork")
+        next_slot = ctx.Value(ctypes.c_int, 0)
+        with ctx.Pool(min(jobs, len(items)), initializer=numbered, initargs=(next_slot,)) as pool:
+            for e in pool.imap_unordered(work, items):
+                errors += e
+                if progress:
+                    progress.done += 1
+    if progress:
+        progress.stage = "removing the top levels"
+    for path in reversed(read):
+        if keep and path == top:
+            continue
+        at(path)
+        try:
+            os.rmdir(path)
+            if counts is not None:
+                counts[slot * COUNTS + 1] += 1
+        except OSError as e:
+            errors += said(path, str(e.strerror))
+    at("")
+    return errors
+
+
+def dataset_of(path: str) -> str | None:
+    """the ZFS file system mounted at path, if one is"""
+    r = subprocess.run(["findmnt", "-n", "-o", "SOURCE,FSTYPE", "--mountpoint", os.path.abspath(path)],
+                       capture_output=True, text=True)
+    found = r.stdout.split()
+    return found[0] if r.returncode == 0 and len(found) == 2 and found[1] == "zfs" else None
+
+
+def mounted_below(path: str) -> list[str]:
+    """the file systems mounted below path (from the kernel's list: none
+    of them looked into)"""
+    top = os.path.abspath(path).rstrip("/") + "/"
+    with open("/proc/self/mountinfo") as f:
+        targets = [re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), line.split()[4]) for line in f]
+    return [m for m in targets if m.startswith(top)]
+
+
+def rolled_back(given: str, path: str, dataset: str, drop: bool) -> bool:
+    """path, emptied by rolling dataset back to its @empty, if it can be;
+    if not, why not's said (but for no @empty), and it's False"""
+    def why_not(why: str) -> bool:
+        print(f"mrmdir: {given}: {why}: removing it file by file instead", file=sys.stderr)
+        return False
+
+    r = subprocess.run(["zfs", "list", "-H", "-d", "1", "-t", "snapshot", "-s", "createtxg", "-o", "name",
+                        dataset], capture_output=True, text=True)
+    names = r.stdout.split()
+    empty = f"{dataset}@empty"
+    if r.returncode != 0 or empty not in names:
+        return False
+    newer = names[names.index(empty) + 1:]
+    below = mounted_below(path)
+    if below:
+        return why_not(f"{below[0]}{f' and {len(below) - 1} more' if len(below) > 1 else ''} mounted below it "
+                       "(left, as they'd be)")
+    if newer and not drop:
+        return why_not(f"a rollback to @empty would destroy {len(newer)} newer snapshot"
+                       f"{'s' if len(newer) > 1 else ''} ({newer[-1].split('@', 1)[1]}"
+                       f"{', ...' if len(newer) > 1 else ''}; --drop-snapshots to)")
+    r = subprocess.run(["zfs", "rollback", *(["-r"] if newer else []), empty], capture_output=True, text=True)
+    if r.returncode != 0:
+        return why_not(f"zfs rollback: {r.stderr.strip()}")
+    for n in newer:
+        print(f"mrmdir: {given}: snapshot {n} destroyed", file=sys.stderr)
+    return True
+
+
+def main() -> int:
+    global dev, counts, where, slot, log
+    ap = argparse.ArgumentParser(description="rm -rf, but faster: many at once",
+                                 argument_default=argparse.SUPPRESS)
+    ap.add_argument("dir", nargs="*", metavar="DIR")
+    ap.add_argument("-j", "--jobs", type=int, metavar="N", help="processes at once (0: one to each core)")
+    ap.add_argument("-v", "--verbose", action="store_true", help="what it's doing, as top shows it")
+    ap.add_argument("--drop-snapshots", action="store_true",
+                    help="roll a ZFS file system back to @empty even if that destroys newer snapshots")
+    # (its settings: schema/formats.scala's Mrmdir)
+    a = mconfig.load(ap, "mrmdir", mformats.Mrmdir.from_json, required=("dir",))
+    if a.jobs < 0:
+        ap.error("jobs: 0 (one to each core), or more")
+    jobs = a.jobs or len(os.sched_getaffinity(0))
+    status = 0
+    for given in a.dir:
+        # (as given, to be said so; relative, from here)
+        path = os.path.normpath(given)
+        try:
+            st = os.lstat(path)
+        except FileNotFoundError:
+            continue
+        except OSError as e:
+            status = said(given, str(e.strerror))
+            continue
+        if os.path.abspath(path) == "/":
+            status = said(given, "the root: not removed")
+            continue
+        if not stat.S_ISDIR(st.st_mode):
+            status = said(given, "not a directory")
+            continue
+        dataset = dataset_of(path)
+        # (a mount point: emptied, and left)
+        keep = dataset is not None or os.path.ismount(path)
+        start = time.monotonic()
+        dev = st.st_dev
+        if dataset and rolled_back(given, path, dataset, a.drop_snapshots):
+            # (and what @empty has: mzfs's new workspace's store.json)
+            if remove(path, jobs, keep=True):
+                status = 1
+            if a.verbose:
+                print(f"mrmdir: {given}: emptied in {time.monotonic() - start:.1f}s (rolled back to "
+                      f"{dataset}@empty; ZFS frees the space in the background)")
+            continue
+        if not a.verbose:
+            if remove(path, jobs, keep=keep):
+                status = 1
+        else:
+            counts = multiprocessing.sharedctypes.RawArray(ctypes.c_int64, (jobs + 1) * COUNTS)
+            where = multiprocessing.sharedctypes.RawArray(ctypes.c_char, (jobs + 1) * WHERE)
+            slot = jobs
+            # (O_APPEND, line by line: each process's lines whole)
+            with tempfile.TemporaryFile("a+", buffering=1) as log:
+                progress = Progress(given, jobs)
+                try:
+                    with progress:
+                        failed = remove(path, jobs, progress, keep)
+                finally:
+                    log.seek(0)
+                    sys.stderr.write(log.read())
+                    log = sys.stderr
+            print(progress.summary())
+            if failed:
+                status = 1
+    return status
+
+
+if __name__ == "__main__":
+    sys.exit(main())

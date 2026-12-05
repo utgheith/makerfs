@@ -1,0 +1,21 @@
+# makerfs, mounted for good: a systemd user service, of the account the
+# mount is for (see README.md). make install puts it in
+# PREFIX/lib/systemd/user, @PREFIX@ made PREFIX (/opt/makerfs), and each
+# account links it: systemctl --user link PREFIX/lib/systemd/user/makerfs.service
+[Unit]
+Description=makerfs: %h/.config/makerfs/makerfs.env's WORKSPACE, its tree mounted
+
+[Service]
+EnvironmentFile=%h/.config/makerfs/makerfs.env
+# (a mount a crash left behind: "Transport endpoint is not connected")
+ExecStartPre=-/usr/bin/fusermount3 -uz ${WORKSPACE}/mount
+# (the shared install, not a checkout's target/: it's replaced on purpose)
+ExecStart=@PREFIX@/bin/makerfs $ARGS ${WORKSPACE}
+# (once what's being made is made; past the timeout, at once)
+ExecStop=@PREFIX@/bin/mstop --timeout 600 ${WORKSPACE}
+TimeoutStopSec=660
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,126 @@
+#!/usr/bin/env bash
+# mzfs [DATASET [MOUNTPOINT [OWNER]]]: makes a ZFS file system for a makerfs
+# workspace, and makes it one: new, as makerfs would start it (see
+# DESIGN.md, "The store as files, history as snapshots").
+#
+#   DATASET     the file system to make: pool/makerfs, say. Missing parents
+#               are made too.
+#   MOUNTPOINT  where it's mounted; by default ZFS's own (/pool/makerfs).
+#   OWNER       who owns it; by default the user logged in (the one who ran
+#               sudo, if it's run by sudo).
+#
+# It turns on dedup and compression (lz4, so sparse files cost little),
+# gives OWNER the mount point, writes a new workspace's store.json there
+# (OWNER's; not mounted, of the version this makerfs's workspaces are),
+# snapshots it so, new, as DATASET@empty, and
+# lets OWNER do all the snapshot operations (zfs allow), so a timer run as
+# OWNER can keep the workspace's history without root, and start it over
+# in an instant, whatever's in it (zfs rollback DATASET@empty; tools/mrmdir
+# does that, given the mount point, and then removes store.json too). All
+# it needs then to be served is its tree: ln -s ~/src/grader/template MOUNTPOINT/tree.
+#
+#   zfs snapshot pool/makerfs@2026-12-01T12:00
+#   zfs list -t snapshot pool/makerfs
+#   zfs destroy pool/makerfs@2026-12-01T12:00
+#
+# Its settings, as the other tools take them (tools/mconfig.py): mzfs.toml
+# beside it has each one's default (dataset, mountpoint, owner: all "",
+# not set); ./local.toml's [mzfs] table is over that, then the
+# environment's mzfs.KEY, then the command line, whose DATASET
+# [MOUNTPOINT [OWNER]], if it gives any, are its alone:
+#
+#   [mzfs]
+#   dataset = "pool/makerfs"
+#   mountpoint = "/srv/makerfs"     # else ZFS's own
+#
+# A relative mount point is from where it's run. The mount point is the
+# workspace: makerfs MOUNTPOINT.
+#
+# Making the file system and delegating need root: it runs what needs it
+# under sudo.
+set -euo pipefail
+
+usage() {
+    echo "usage: $(basename "$0") [DATASET [MOUNTPOINT [OWNER]]]" >&2
+    exit 2
+}
+
+# mzfs.toml's DATASET MOUNTPOINT OWNER, under local.toml's and the
+# environment's: a line each ("" if not set); its settings,
+# schema/formats.scala's Mzfs
+read_settings='
+import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import mconfig
+import mformats
+try:
+    base, s = mconfig.layers("mzfs", Path(sys.argv[1]))
+    mformats.Mzfs.from_json(base, f"{sys.argv[1]}/mzfs.toml: mzfs")
+    m = mformats.Mzfs.from_json(s, "mzfs")
+except (mconfig.Error, ValueError) as e:
+    sys.exit(f"mzfs: {e}")
+for k, v in vars(m).items():
+    if "\n" in v:
+        sys.exit(f"mzfs: {k}: on one line")
+print(m.dataset, m.mountpoint, m.owner, sep="\n")
+'
+
+case ${1:-} in
+-h | --help) usage ;;
+-*) usage ;;
+esac
+[[ $# -le 3 ]] || usage
+if [[ $# -eq 0 ]]; then
+    given=$(python3 -I -c "$read_settings" "$(dirname "$(realpath "$0")")") || exit 2
+    mapfile -t fields <<<"$given"
+    set -- "${fields[0]}" "${fields[1]:-}" "${fields[2]:-}"
+fi
+if [[ -z ${1:-} ]]; then
+    echo "mzfs: a DATASET is required: on the command line, in local.toml" \
+        "([mzfs] dataset = ...), or as mzfs.dataset=..." >&2
+    exit 2
+fi
+
+dataset=$1
+mountpoint=${2:-}
+[[ -z $mountpoint || $mountpoint == /* ]] || mountpoint=$PWD/$mountpoint
+owner=${3:-}
+owner=${owner:-${SUDO_USER:-$(logname 2>/dev/null || id -un)}}
+
+# what snapshots take: making, listing, comparing, sending, receiving,
+# holding, rolling back to, cloning, renaming and destroying them. zfs
+# destroy needs mount as well; zfs clone and zfs receive need create (and
+# mount) where the new file system goes.
+perms=snapshot,destroy,mount,rollback,hold,release,diff,send,receive,bookmark,clone,create,promote,rename
+
+as_root() {
+    if [[ $(id -u) -eq 0 ]]; then "$@"; else sudo "$@"; fi
+}
+
+id "$owner" >/dev/null 2>&1 || { echo "mzfs: no user $owner" >&2; exit 1; }
+if zfs list -H -o name "$dataset" >/dev/null 2>&1; then
+    echo "mzfs: $dataset is there already" >&2
+    exit 1
+fi
+
+options=(-o dedup=on -o compression=lz4)
+[[ -n $mountpoint ]] && options+=(-o "mountpoint=$mountpoint")
+as_root zfs create -p "${options[@]}" "$dataset"
+
+at=$(zfs get -H -o value mountpoint "$dataset")
+as_root chown "$owner:" "$at"
+# a new workspace's superblock, as makerfs writes it (serde_json's, keys in
+# order): not mounted, and of the version makerfs's workspaces are
+# (src/main.rs, VERSION: they change together)
+printf '{"mount_path":null,"version":[2,0]}\n' | as_root tee "$at/store.json" >/dev/null
+as_root chown "$owner:" "$at/store.json"
+# (a new workspace, OWNER's: what a rollback to it leaves)
+as_root zfs snapshot "$dataset@empty"
+as_root zfs allow -u "$owner" "$perms" "$dataset"
+
+echo "mzfs: $dataset, mounted at $at, owned by $owner: a new workspace" \
+    "(its tree to be linked in: ln -s TREE $at/tree)"
+zfs get -H -o property,value dedup,compression,mountpoint "$dataset"
+zfs allow "$dataset"
+zfs list -H -t snapshot -o name "$dataset"

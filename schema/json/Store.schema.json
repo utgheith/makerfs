@@ -1,0 +1,39 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$comment": "generated from schema/formats.scala by schema/generate.scala (make schema): don't edit",
+  "title": "Store",
+  "description": "WORKSPACE/store.json: the workspace's superblock (as a file system's), what says a directory is a makerfs workspace (see src/main.rs, META).",
+  "type": "object",
+  "properties": {
+    "mount_path": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "where it's mounted, absolute, while it is; null when it isn't (a path when makerfs starts: a run that didn't end cleanly)"
+    },
+    "version": {
+      "type": "array",
+      "prefixItems": [
+        {
+          "type": "integer"
+        },
+        {
+          "type": "integer"
+        }
+      ],
+      "items": false,
+      "minItems": 2,
+      "maxItems": 2,
+      "description": "its format's (MAJOR, MINOR): a major's change is one an older makerfs couldn't read; a minor's, one it could"
+    }
+  },
+  "required": [
+    "version"
+  ],
+  "additionalProperties": true
+}

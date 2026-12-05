@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$comment": "generated from schema/formats.scala by schema/generate.scala (make schema): don't edit",
+  "title": "Mtop",
+  "description": "mtop's settings: every one, with its default (mtop has none of its own). Over them, in order: ./local.toml's [mtop] table, the environment's mtop.KEY=VALUE, and the command line (see tools/mconfig.py). \"\" is a setting not set. Relative paths are from where mtop is run.",
+  "type": "object",
+  "properties": {
+    "workspace": {
+      "type": "string",
+      "description": "The workspace whose mount (WORKSPACE/mount) to watch (WORKSPACE on the command line).",
+      "default": "workspace"
+    },
+    "once": {
+      "type": "boolean",
+      "description": "Print it once, no screen redrawn (--once).",
+      "default": false
+    },
+    "n": {
+      "type": "number",
+      "description": "How often to redraw, in seconds (-n).",
+      "default": 1.0
+    }
+  },
+  "required": [
+    "workspace",
+    "once",
+    "n"
+  ],
+  "additionalProperties": false
+}

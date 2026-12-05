@@ -1,0 +1,40 @@
+# `make verify`: Verus on src/verified_core.rs, on every push and pull
+# request.
+name: verify
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: verify (Verus)
+    runs-on: ubuntu-24.04
+    env:
+      # (the release Cargo.toml's vstd is from: they come out together, and
+      # this one wants its own Rust)
+      VERUS_RELEASE: 0.2026.09.06.8dea4a2
+      VERUS_RUST: 1.98.0
+      Z3: 4.16.0
+    steps:
+      - uses: actions/checkout@v4
+      - name: install Verus
+        run: |
+          rustup toolchain install "$VERUS_RUST" --profile minimal
+          curl -sSfL -o "$RUNNER_TEMP/verus.zip" \
+            "https://github.com/verus-lang/verus/releases/download/release/$VERUS_RELEASE/verus-$VERUS_RELEASE-x86-linux.zip"
+          unzip -q "$RUNNER_TEMP/verus.zip" -d "$RUNNER_TEMP"
+          echo "VERUS=$RUNNER_TEMP/verus-x86-linux/verus" >> "$GITHUB_ENV"
+      # (Verus's release has no z3 of its own: this one's what it's run
+      # with at home)
+      - name: install z3
+        run: |
+          z3=z3-$Z3-x64-glibc-2.39
+          curl -sSfL -o "$RUNNER_TEMP/z3.zip" "https://github.com/Z3Prover/z3/releases/download/z3-$Z3/$z3.zip"
+          unzip -q "$RUNNER_TEMP/z3.zip" -d "$RUNNER_TEMP"
+          echo "VERUS_Z3_PATH=$RUNNER_TEMP/$z3/bin/z3" >> "$GITHUB_ENV"
+          "$RUNNER_TEMP/$z3/bin/z3" --version
+      - run: make verify

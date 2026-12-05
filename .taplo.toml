@@ -1,0 +1,47 @@
+# Taplo's settings (Even Better TOML's, in VS Code; taplo check): the TOML
+# files here checked, and completed, by the JSON Schemas generated from
+# schema/formats.scala (make schema). A path's from here.
+
+[[rule]]
+include = ["makerfs.toml"]
+schema = { path = "schema/json/Makerfs.schema.json" }
+
+[[rule]]
+include = ["tools/mdeps.toml"]
+schema = { path = "schema/json/Mdeps.schema.json" }
+
+[[rule]]
+include = ["tools/mpod.toml"]
+schema = { path = "schema/json/Mpod.schema.json" }
+
+[[rule]]
+include = ["tools/mrmdir.toml"]
+schema = { path = "schema/json/Mrmdir.schema.json" }
+
+[[rule]]
+include = ["tools/msetup.toml"]
+schema = { path = "schema/json/Msetup.schema.json" }
+
+[[rule]]
+include = ["tools/mstat.toml"]
+schema = { path = "schema/json/Mstat.schema.json" }
+
+[[rule]]
+include = ["tools/mstop.toml"]
+schema = { path = "schema/json/Mstop.schema.json" }
+
+[[rule]]
+include = ["tools/mtop.toml"]
+schema = { path = "schema/json/Mtop.schema.json" }
+
+[[rule]]
+include = ["tools/mtree.toml"]
+schema = { path = "schema/json/Mtree.schema.json" }
+
+[[rule]]
+include = ["tools/mzfs.toml"]
+schema = { path = "schema/json/Mzfs.schema.json" }
+
+[[rule]]
+include = ["local.toml"]
+schema = { path = "schema/json/local.schema.json" }

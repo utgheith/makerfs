@@ -1,0 +1,42 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$comment": "generated from schema/formats.scala by schema/generate.scala (make schema): don't edit",
+  "title": "Mdeps",
+  "description": "mdeps's settings: every one, with its default (mdeps has none of its own). Over them, in order: ./local.toml's [mdeps] table, the environment's mdeps.KEY=VALUE, and the command line (see tools/mconfig.py). \"\" is a setting not set. Relative paths are from where mdeps is run.",
+  "type": "object",
+  "properties": {
+    "workspace": {
+      "type": "string",
+      "description": "The workspace (WORKSPACE on the command line).",
+      "default": "workspace"
+    },
+    "path": {
+      "type": "string",
+      "description": "The path in the workspace's mount, from its top, to show what it was made from (PATH on the command line; required).",
+      "default": ""
+    },
+    "up": {
+      "type": "boolean",
+      "description": "The other way: what read PATH, and what read that (--up).",
+      "default": false
+    },
+    "depth": {
+      "type": "integer",
+      "description": "How many levels; -1: all (--depth).",
+      "default": -1
+    },
+    "all": {
+      "type": "boolean",
+      "description": "Every read, on a line of its own (--all).",
+      "default": false
+    }
+  },
+  "required": [
+    "workspace",
+    "path",
+    "up",
+    "depth",
+    "all"
+  ],
+  "additionalProperties": false
+}

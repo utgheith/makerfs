@@ -1,0 +1,39 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$comment": "generated from schema/formats.scala by schema/generate.scala (make schema): don't edit",
+  "title": "Mrmdir",
+  "description": "mrmdir's settings: every one, with its default (mrmdir has none of its own). Over them, in order: ./local.toml's [mrmdir] table, the environment's mrmdir.KEY=VALUE, and the command line (see tools/mconfig.py). Relative paths are from where mrmdir is run.",
+  "type": "object",
+  "properties": {
+    "dir": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "The directories to remove (required). On the command line: DIR...",
+      "default": []
+    },
+    "jobs": {
+      "type": "integer",
+      "description": "How many processes remove at once (-j; 0: one to each core). Past 8 or so they mostly wait on each other (in the kernel; ZFS's), so more slows it.",
+      "default": 8
+    },
+    "verbose": {
+      "type": "boolean",
+      "description": "What it's doing, as top shows it (-v).",
+      "default": false
+    },
+    "drop-snapshots": {
+      "type": "boolean",
+      "description": "Roll a ZFS file system back to its @empty snapshot (to empty it in an instant) even if that destroys snapshots newer than it, mpod's say (--drop-snapshots).",
+      "default": false
+    }
+  },
+  "required": [
+    "dir",
+    "jobs",
+    "verbose",
+    "drop-snapshots"
+  ],
+  "additionalProperties": false
+}

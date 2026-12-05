@@ -1,0 +1,57 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$comment": "generated from schema/formats.scala by schema/generate.scala (make schema): don't edit",
+  "title": "Makerfs",
+  "description": "makerfs's settings: every one, with its default (makerfs has none of its own). Copied beside the program when it's built (build.rs) and installed (make install). Over them, in order: ./local.toml's [makerfs] table, the environment's makerfs.KEY=VALUE, and the command line (see src/main.rs, settings). \"\" is a setting not set. Relative paths are from where makerfs is run. Under mpod, workspace and memory are mpod's (given on makerfs's command line).",
+  "type": "object",
+  "properties": {
+    "workspace": {
+      "type": "string",
+      "description": "The workspace: a directory of tree (the tree to mount, or a link to it, put there by hand), mount (where it's mounted), store, log and store.json (made by makerfs). On the command line: WORKSPACE.",
+      "default": "workspace"
+    },
+    "memory": {
+      "type": "string",
+      "description": "The most memory the makers, and all they run, may use together: a size (K, M, G and T are powers of 1024), or \"none\"; \"\": three quarters of the machine's (with systemd; without it, no cap).",
+      "default": ""
+    },
+    "clean": {
+      "type": "boolean",
+      "description": "Empty the store first (--clean).",
+      "default": false
+    },
+    "prune": {
+      "type": "boolean",
+      "description": "Drop from the store first what no current listing reaches (--prune).",
+      "default": false
+    },
+    "refresh": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Refresh these clocks (MOUNT/.clock/*) at the start, so what read them is made again (--refresh CLOCK, again for each).",
+      "default": []
+    },
+    "refresh-all": {
+      "type": "boolean",
+      "description": "Refresh all of them (--refresh-all).",
+      "default": false
+    },
+    "retry-failed": {
+      "type": "boolean",
+      "description": "Make every failure kept again when it's next asked for (--retry-failed).",
+      "default": false
+    }
+  },
+  "required": [
+    "workspace",
+    "memory",
+    "clean",
+    "prune",
+    "refresh",
+    "refresh-all",
+    "retry-failed"
+  ],
+  "additionalProperties": false
+}

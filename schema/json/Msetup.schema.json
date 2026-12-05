@@ -1,0 +1,51 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$comment": "generated from schema/formats.scala by schema/generate.scala (make schema): don't edit",
+  "title": "Msetup",
+  "description": "msetup's settings: every one, with its default (msetup has none of its own). Over them, in order: ./local.toml's [msetup] table, the environment's msetup.KEY=VALUE, and the command line (see tools/mconfig.py). \"\" is a setting not set. Relative paths are from where msetup is run.",
+  "type": "object",
+  "properties": {
+    "makerfs": {
+      "type": "string",
+      "description": "The makerfs repository, REPO[#BRANCH]; \"\": the origin of the checkout msetup is in, at its branch (--makerfs).",
+      "default": ""
+    },
+    "account": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "The accounts with a mount, NAME=REPO[#BRANCH]: each over REPO's tree (--account, again for each).",
+      "default": []
+    },
+    "pool": {
+      "type": "string",
+      "description": "The ZFS pool (--pool).",
+      "default": "rp2"
+    },
+    "machine": {
+      "type": "string",
+      "description": "The machine's name; \"\": its short host name (--machine).",
+      "default": ""
+    },
+    "start": {
+      "type": "boolean",
+      "description": "Enable and start each account's makerfs (--start).",
+      "default": false
+    },
+    "dry-run": {
+      "type": "boolean",
+      "description": "Say what would be done, and do nothing (--dry-run).",
+      "default": false
+    }
+  },
+  "required": [
+    "makerfs",
+    "account",
+    "pool",
+    "machine",
+    "start",
+    "dry-run"
+  ],
+  "additionalProperties": false
+}

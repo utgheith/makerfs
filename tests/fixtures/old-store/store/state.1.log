@@ -1,0 +1,9 @@
+r	0	u	s	greetings		2	D	-	d	
+r	1	u	s	greetings/alice.txt		0	D	-	a	
+r	2	u	c	greetings	alice.txt	8	D	u2.2	-	4:3,5:4,6:5,7:7
+r	3	u	l	greetings		6	D	u3.1	-	4:3,5:4,6:5
+r	4	u	s	greetings/(maker)/maker.py		3	D	-	f678,1795960778412408612,1795960778412408612,659314,664,4b1ec455012d8e38	
+r	5	u	s	inputs		4	D	-	d	
+r	6	u	s	inputs/names.txt		5	D	-	f10,1795960778412541754,1795960778412541754,659317,664,bd5ac20a58ac8f04	
+r	7	u	s	inputs/greeting.txt		7	D	-	f6,1795960778412481841,1795960778412481841,659316,664,a9bc80cca21f28b3	
+end	8	2	8

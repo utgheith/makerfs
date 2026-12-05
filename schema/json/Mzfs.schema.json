@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$comment": "generated from schema/formats.scala by schema/generate.scala (make schema): don't edit",
+  "title": "Mzfs",
+  "description": "mzfs's settings: every one, with its default (mzfs has none of its own). Over them, in order: ./local.toml's [mzfs] table, the environment's mzfs.KEY=VALUE, and the command line (see tools/mconfig.py). \"\" is a setting not set. Relative paths are from where mzfs is run. On the command line: DATASET [MOUNTPOINT [OWNER]].",
+  "type": "object",
+  "properties": {
+    "dataset": {
+      "type": "string",
+      "description": "The ZFS file system to make, and its parents if they're missing (required; DATASET).",
+      "default": ""
+    },
+    "mountpoint": {
+      "type": "string",
+      "description": "Where it's mounted; \"\": ZFS's own, /POOL/... (MOUNTPOINT).",
+      "default": ""
+    },
+    "owner": {
+      "type": "string",
+      "description": "Who owns it, and its snapshots; \"\": the user logged in, the one who ran sudo if it's run by sudo (OWNER).",
+      "default": ""
+    }
+  },
+  "required": [
+    "dataset",
+    "mountpoint",
+    "owner"
+  ],
+  "additionalProperties": false
+}

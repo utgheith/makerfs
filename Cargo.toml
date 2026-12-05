@@ -1,0 +1,17 @@
+[package]
+name = "makerfs"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+fuser = { version = "0.18.0", default-features = false }
+libc = "0.2.191"
+serde_json = "1.0.154"
+# (src/formats.rs: the formats' types, generated from schema/formats.scala)
+serde = { version = "1.0.229", features = ["derive"] }
+# (verus!, for core.rs: the version must be the one Verus, which verifies
+# it, was released with; see tools/verus-prove.sh)
+vstd = "=0.0.0-2026-09-06-0133"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "sync", "process", "io-util", "macros", "time"] }
+# (makerfs.toml, read: --config; its writing not needed)
+toml = { version = "1.2.3", default-features = false, features = ["std", "serde", "parse"] }

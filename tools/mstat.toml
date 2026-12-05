@@ -1,0 +1,26 @@
+# generated from schema/formats.scala by schema/generate.scala (make schema): don't edit
+#
+# mstat's settings: every one, with its default (mstat has none of its own).
+# Over them, in order: ./local.toml's [mstat] table, the environment's
+# mstat.KEY=VALUE, and the command line (see tools/mconfig.py). "" is a
+# setting not set. Relative paths are from where mstat is run. On the
+# command line: WORKSPACE [INTERVAL [COUNT]].
+
+# The workspace whose mount (WORKSPACE/mount) to count.
+workspace = "workspace"
+
+# Seconds between lines; 0: one line, what it did since it was mounted
+# (INTERVAL).
+interval = 0.0
+
+# How many lines; 0: until ^C (COUNT).
+count = 0
+
+# A line per kind of request too (-o).
+o = false
+
+# Each line's time first (-t).
+t = false
+
+# Not the first line, what it did since it was mounted (-y).
+y = false

@@ -1,0 +1,22 @@
+# generated from schema/formats.scala by schema/generate.scala (make schema): don't edit
+#
+# mdeps's settings: every one, with its default (mdeps has none of its own).
+# Over them, in order: ./local.toml's [mdeps] table, the environment's
+# mdeps.KEY=VALUE, and the command line (see tools/mconfig.py). "" is a
+# setting not set. Relative paths are from where mdeps is run.
+
+# The workspace (WORKSPACE on the command line).
+workspace = "workspace"
+
+# The path in the workspace's mount, from its top, to show what it was
+# made from (PATH on the command line; required).
+path = ""
+
+# The other way: what read PATH, and what read that (--up).
+up = false
+
+# How many levels; -1: all (--depth).
+depth = -1
+
+# Every read, on a line of its own (--all).
+all = false
