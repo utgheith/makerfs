@@ -124,7 +124,7 @@ EOS
 cp "$work/deps.py" "deps/(maker)/maker.py"
 cat deps/b > /dev/null
 # (the state's written at most a second after)
-eventually "mdeps prints what a product was made from (a maker's version, then its files)" "deps/b deps/a deps/(maker) version: its files deps/(maker)/maker.py depsin/in deps/(maker) version: its files  (above)" \
+eventually "mdeps prints what a product was made from (a maker's version, then its files)" "deps/b deps/a deps/(maker) version: its files deps/(maker)/maker.py deps/(makers) depsin/in deps/(maker) version: its files  (above) deps/(makers)" \
   deps_of "$ws" deps/b
 echo two > depsin/in
 out_of_date() { "$here/tools/mdeps" "$ws" deps/b | grep -o '! .*' | sort -u | words; }
@@ -402,35 +402,40 @@ rm -r "$work/tree/having" "$work/tree/wanting"
 echo "# templates"
 check "a template's instances, as its maker names them" "<team> blue red" "$(ls teams | words)"
 check "  each made as the template says" "alice bob|carol" "$(cat teams/red/members.txt | words)|$(cat teams/blue/members.txt)"
-check "  a link it makes" "runs/0" "$(readlink teams/red/first)"
+check "  a link it makes" "runs/000" "$(readlink teams/red/first)"
 check "  its log says what it ran: the command line, how it ended" "yes yes" \
   "$(l="$st/production_logs/teams/red/members.txt.log"
     grep -qE '^[0-9:.]+ \$ sort .*/given$' "$l" && echo -n 'yes '; grep -qE '^[0-9:.]+   exit 0 \([0-9.]+s\)$' "$l" && echo yes)"
 check "a template, seen as itself: just its files" "(maker) runs" "$(ls "teams/<team>" | words)"
 check "an instance's files are read-only" "Permission denied" "$(echo x 2>&1 >> "teams/red/(maker)/maker.py" | sed 's/.*: //')"
-check "  and so are a template's within an instance" "Permission denied" "$(echo x 2>&1 >> "teams/red/runs/<n>/(maker)/maker.py" | sed 's/.*: //')"
+check "  and so are a template's within an instance" "Permission denied" "$(echo x 2>&1 >> "teams/red/runs/<n:999>/(maker)/maker.py" | sed 's/.*: //')"
 check "a new name in a computed directory is refused" "Read-only file system" "$(touch teams/new 2>&1 | sed 's/.*: //')"
 check "  and in an instance" "Permission denied" "$(touch teams/red/new 2>&1 | sed 's/.*: //')"
-check "a template whose maker has mkdir: no instances till they're made" "<n>" "$(ls teams/red/runs | words)"
-mkdir teams/red/runs/0 teams/blue/runs/0
-check "  mkdir makes one" "0 pass fail" "$(ls teams/red/runs | grep -v '<') $(cat teams/red/runs/0/outcome teams/blue/runs/0/outcome | words)"
+check "a template whose maker has mkdir: no instances till they're made" "<n:999>" "$(ls teams/red/runs | words)"
+mkdir teams/red/runs/000 teams/blue/runs/000
+check "  mkdir makes one" "000 pass fail" "$(ls teams/red/runs | grep -v '<') $(cat teams/red/runs/000/outcome teams/blue/runs/000/outcome | words)"
 check "  each happy or sad, as its maker says: counted for mtop" "1 1" \
   "$(sed -n 1p .status | python3 -c 'import json, sys; t = json.load(sys.stdin); print(t["happy"], t["sad"])')"
 check "    shown by mtop, with the latest sad ones" "happy 1, sad 1 1" \
   "$("$here/tools/mtop" --once .. | awk 'NR == 3 {print $1, $2, $3, $4} / sad: / {n++} END {print n}' | words | sed 's/,$//; s/ (as.*//')"
 # (what's described, as it's being made)
 while :; do grep -o '"about":"[^"]*"' .status; sleep 0.02; done > "$work/about" & poll=$!
-mkdir teams/red/runs/1
-cat teams/red/runs/1/outcome > /dev/null
+mkdir teams/red/runs/001
+cat teams/red/runs/001/outcome > /dev/null
 kill $poll; wait $poll 2> /dev/null
-check "  a run describes itself (mtop shows it)" '"about":"run red#1"' "$(grep -v '"about":""' "$work/about" | sort -u)"
+check "  a run describes itself (mtop shows it)" '"about":"run red#001"' "$(grep -v '"about":""' "$work/about" | sort -u)"
+check "  mkdir of a name the template's pattern (<n:999>) doesn't fit (00) is refused" "EINVAL" \
+  "$(python3 -c 'import errno, os, sys
+try: os.mkdir(sys.argv[1])
+except OSError as e: print(errno.errorcode[e.errno])' teams/red/runs/00)"
+check "    and it isn't there" "No such file or directory" "$(gone teams/red/runs/00)"
 check "  mkdir is refused where a template doesn't take it" "Read-only file system" "$(mkdir teams/green 2>&1 | sed 's/.*: //')"
-rmdir teams/red/runs/1
-check "  rmdir removes one" "0" "$(ls -d teams/red/runs/1 2>/dev/null | wc -l)"
-check "    what's in it too" "No such file or directory" "$(gone teams/red/runs/1/outcome)"
+rmdir teams/red/runs/001
+check "  rmdir removes one" "0" "$(ls -d teams/red/runs/001 2>/dev/null | wc -l)"
+check "    what's in it too" "No such file or directory" "$(gone teams/red/runs/001/outcome)"
 was="$(runs 'team red produce members.txt') $(runs 'team blue produce members.txt')"
 before="$(( $(runs 'team red produce members.txt') + 1 )) $(( $(runs 'team blue produce members.txt') + 1 ))"
-red0=$(runs 'run red/0 produce outcome')
+red0=$(runs 'run red/000 produce outcome')
 echo "# edited" >> "teams/<team>/(maker)/maker.py"
 cat teams/red/members.txt teams/blue/members.txt > /dev/null
 check "editing a template's maker at its own path, its version kept: its instances' products aren't made again" "$was" \
@@ -439,8 +444,59 @@ versioned "teams/<team>/(maker)/maker.py" 2
 cat teams/red/members.txt teams/blue/members.txt > /dev/null
 check "  a new version: every instance's are" "$before" \
   "$(runs 'team red produce members.txt') $(runs 'team blue produce members.txt')"
-cat teams/red/runs/0/outcome > /dev/null
-check "  the same, so what reads them isn't" "$red0" "$(runs 'run red/0 produce outcome')"
+cat teams/red/runs/000/outcome > /dev/null
+check "  the same, so what reads them isn't" "$red0" "$(runs 'run red/000 produce outcome')"
+
+echo "# several makers in a directory"
+# (a maker at $1/$2, labeled $3 in $MAKERFS_LOG, listing the rest: each
+# name made as its label)
+maker_at() {
+  local d="$work/tree/$1/$2" label=$3 names
+  shift 3
+  names=$(printf '"%s", ' "$@")
+  mkdir -p "$d"
+  cat > "$d/maker.py" <<EOS
+import makerfs
+class M(makerfs.Maker):
+    def label(self):
+        return "$label"
+    async def list(self):
+        return [$names]
+    async def produce(self, name):
+        self.req.out(name).write_text("$label\n")
+EOS
+}
+maker_at split "(maker:ccc)" ccc abc xyz
+maker_at split "(maker:99)" 99 42
+maker_at split "(maker)" rest readme.txt x1
+check "every maker's names" "42 abc readme.txt x1 xyz" "$(ls split | grep -v '^(' | words)"
+check "  each made by the maker whose pattern takes it, (maker) the rest" "ccc ccc 99 rest rest" \
+  "$(cat split/abc split/xyz split/42 split/readme.txt split/x1 | words)"
+was="$(runs 'ccc produce abc') $(runs 'rest produce readme.txt')"
+echo "# edited" >> "split/(maker:99)/maker.py"
+cat split/abc split/42 split/readme.txt > /dev/null
+check "  an edited maker: only what it makes is made again" "$was 2" \
+  "$(runs 'ccc produce abc') $(runs 'rest produce readme.txt') $(runs '99 produce 42')"
+mkdir "split/(maker:c9)"
+cat > "split/(maker:c9)/maker.py" <<'EOS'
+import makerfs
+class M(makerfs.Maker):
+    async def list(self):
+        return ["x1"]
+    async def produce(self, name):
+        self.req.out(name).write_text("c9\n")
+EOS
+check "  a maker added, its pattern taking a name (maker) made: made again by it" "c9" "$(cat split/x1)"
+check "    and (maker)'s list, still naming it, fails" "Input/output error" "$(ls split 2>&1 > /dev/null | sed 's/.*: //; s/ (os error [0-9]*)//')"
+check "      its log says why" "1" "$(grep -c 'it lists "x1", which (maker:c9) makes' "$st/production_logs/split/(list).log")"
+maker_at badlist "(maker:99)" 99 42 7
+check "a maker listing a name its pattern doesn't take fails" "Input/output error" "$(ls badlist 2>&1 > /dev/null | sed 's/.*: //; s/ (os error [0-9]*)//')"
+check "  its log says why" "1" "$(grep -c 'it lists "7", which its pattern doesn.t take' "$st/production_logs/badlist/(maker:99)/(list).log")"
+maker_at clash "(maker:ccc)" ccc abc
+maker_at clash "(maker:c+)" cplus abc
+check "two makers whose patterns could take one name: an error" "Input/output error" "$(gone clash/abc)"
+check "  makerfs says which" "yes" "$(grep -q 'clash: (maker:c+) and (maker:ccc) could both take a name' "$work/fs.err" && echo yes)"
+rm -r "$work/tree/split" "$work/tree/badlist" "$work/tree/clash"
 
 echo "# a new workspace: its tree alone"
 # (outside the repository, as the other)
@@ -467,8 +523,8 @@ mounted
 cat greetings/alice.txt summary/all.txt > /dev/null
 check "nothing is produced again" 4 "$(runs 'greetings produce alice.txt')"
 check "  and failures stay cached" 1 "$(runs 'loop produce x')"
-check "  instances made with mkdir are still there" "0" "$(ls teams/red/runs | grep -v '<' | words)"
-check "    and aren't made again" "$red0" "$(cat teams/red/runs/0/outcome > /dev/null; runs 'run red/0 produce outcome')"
+check "  instances made with mkdir are still there" "000" "$(ls teams/red/runs | grep -v '<' | words)"
+check "    and aren't made again" "$red0" "$(cat teams/red/runs/000/outcome > /dev/null; runs 'run red/000 produce outcome')"
 sleep 1.5
 check "  and its files are its state: no state file" "" "$(ls "$st" | grep '^state')"
 unmounted
@@ -1019,7 +1075,7 @@ greeted=$(runs 'greetings produce alice.txt')
 mounted
 check "  a start from its files: what's made isn't made again" "hey, alice $greeted" "$(cat greetings/alice.txt) $(runs 'greetings produce alice.txt')"
 unmounted
-check "  mdeps reads its state" "greetings/alice.txt greetings/(maker) version: its files greetings/(maker)/maker.py inputs/greeting.txt inputs/names.txt" \
+check "  mdeps reads its state" "greetings/alice.txt greetings/(maker) version: its files greetings/(maker)/maker.py greetings/(makers) inputs/greeting.txt inputs/names.txt" \
   "$("$here/tools/mdeps" "$ws" greetings/alice.txt | sed 's/^[^a-z]*//' | words)"
 check "  its settings, as schema/formats.scala's Mdeps has them (a whole number's depth)" \
   "mdeps: error: mdeps.depth: not a whole number: 1.5" \

@@ -143,7 +143,7 @@ def load(store: Path) -> list[Unit]:
         f = line.split("\t")
         _, tag, a, b, version, status, _, fp, deps = f
         path = {"c": lambda: join(unesc(a), unesc(b)), "k": lambda: f".clock/{unesc(a)}",
-                "v": lambda: join(unesc(a), "(maker)")}.get(tag, lambda: unesc(a))()
+                "v": lambda: maker_path(unesc(a))}.get(tag, lambda: unesc(a))()
         read = [(int(u), int(v)) for u, v in (d.split(":") for d in deps.split(",") if d)]
         units.append(Unit(tag, path, int(version), status, read, fp))
     return units
@@ -197,8 +197,13 @@ KINDS = {"l": " list", "n": " instances", "m": " made with mkdir"}
 STORE = Path(".")
 
 
+def maker_path(key: str) -> str:
+    """the maker a version's key names: DIR, DIR/(maker); DIR/(maker:P), itself"""
+    return key if re.fullmatch(r"\(maker:.+\)", key.rsplit("/", 1)[-1]) else join(key, "(maker)")
+
+
 def version_said(path: str) -> str:
-    """what the maker at `path` (DIR/(maker)) said its version is"""
+    """what the maker at `path` (DIR/(maker) or DIR/(maker:P)) said its version is"""
     d = path.removesuffix("(maker)").rstrip("/")
     try:
         said = (STORE / "lists" / d / "(version)" / ".list").read_text().strip()

@@ -172,6 +172,9 @@ pub(crate) const LIST: &str = ".list";
 // the instances people made, in the store: `dir\tname` per line
 pub(crate) const MADE: &str = "made";
 
+// a directory's makers (makers_of) and its template (template_of)
+type Shape = (Vec<String>, Option<String>);
+
 // what a unit is
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub enum Key {
@@ -401,7 +404,7 @@ pub struct Inner {
     notifier: OnceLock<fuser::Notifier>,
     next_job: AtomicU64,
     // by directory: what computed found (see it)
-    shapes: RwLock<HashMap<PathBuf, (bool, Option<String>)>>,
+    shapes: RwLock<HashMap<PathBuf, Shape>>,
 }
 
 pub struct MakerFs(Arc<Inner>);
@@ -917,14 +920,289 @@ pub fn remove_tree(p: &Path) -> io::Result<()> {
 }
 
 // the variable a template's name gives its instances, if it's a template's
-// name: <NAME>, NAME a lowercase identifier (so never PATH, HOME, ...)
+// name: <NAME> or <NAME:PATTERN>, NAME a lowercase identifier (so never
+// PATH, HOME, ...) and PATTERN one `pattern` takes
 pub fn template_var(name: &str) -> Option<&str> {
-    let v = name.strip_prefix('<')?.strip_suffix('>')?;
+    template_parts(name).map(|(v, _)| v)
+}
+
+// a template's name, split: its variable and its pattern, if it has one
+fn template_parts(name: &str) -> Option<(&str, Option<Vec<Piece>>)> {
+    let inner = name.strip_prefix('<')?.strip_suffix('>')?;
+    let (v, p) = match inner.split_once(':') {
+        Some((v, p)) => (v, Some(pattern(p)?)),
+        None => (inner, None),
+    };
     let mut b = v.bytes();
     let first = b.next()?;
     (first.is_ascii_lowercase()
         && b.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_'))
-    .then_some(v)
+    .then_some((v, p))
+}
+
+// whether `name` may be an instance of template `t`: any name, if its name
+// has no pattern
+fn fits_template(t: &str, name: &str) -> bool {
+    match template_parts(t) {
+        Some((_, Some(p))) => fits(&p, &name.chars().collect::<Vec<_>>()),
+        _ => true,
+    }
+}
+
+// A template's pattern, as in a COBOL PIC: each character stands for one
+// of a name's. 9 a decimal digit, 7 an octal one, f a lowercase hex digit,
+// F an uppercase one, c a lowercase letter, C an uppercase one (all ASCII);
+// \x the character x itself, and any other character itself. * after one
+// repeats it 0 or more times, + 1 or more. It matches the whole name, the
+// same in any language: no regex dialect to agree on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Class {
+    Digit,
+    Octal,
+    Hex,
+    HexUpper,
+    Lower,
+    Upper,
+    Is(char),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Piece {
+    class: Class,
+    // how many times: at least `min` (0 or 1), and any more if `more`
+    min: usize,
+    more: bool,
+}
+
+impl Class {
+    fn has(self, c: char) -> bool {
+        match self {
+            Class::Digit => c.is_ascii_digit(),
+            Class::Octal => ('0'..='7').contains(&c),
+            Class::Hex => c.is_ascii_digit() || ('a'..='f').contains(&c),
+            Class::HexUpper => c.is_ascii_digit() || ('A'..='F').contains(&c),
+            Class::Lower => c.is_ascii_lowercase(),
+            Class::Upper => c.is_ascii_uppercase(),
+            Class::Is(x) => c == x,
+        }
+    }
+}
+
+// the pieces of pattern `p`, if it is one: not empty, no * or + with
+// nothing before it or after another, no \ at its end
+fn pattern(p: &str) -> Option<Vec<Piece>> {
+    let mut pieces: Vec<Piece> = Vec::new();
+    let mut repeated = true; // (nothing yet to repeat)
+    let mut cs = p.chars();
+    while let Some(c) = cs.next() {
+        let class = match c {
+            '*' | '+' => {
+                if repeated {
+                    return None;
+                }
+                let last = pieces.last_mut()?;
+                last.min = usize::from(c == '+');
+                last.more = true;
+                repeated = true;
+                continue;
+            }
+            '\\' => Class::Is(cs.next()?),
+            '9' => Class::Digit,
+            '7' => Class::Octal,
+            'f' => Class::Hex,
+            'F' => Class::HexUpper,
+            'c' => Class::Lower,
+            'C' => Class::Upper,
+            x => Class::Is(x),
+        };
+        pieces.push(Piece {
+            class,
+            min: 1,
+            more: false,
+        });
+        repeated = false;
+    }
+    (!pieces.is_empty()).then_some(pieces)
+}
+
+// A directory's makers: (maker), and (maker:PATTERN), each the maker of
+// the names its pattern fits; (maker), of the names none fits. Two
+// patterns that could fit one name are an error (makers_of): which maker
+// makes a name never depends on an order.
+
+// `name`'s pattern, if it's a maker's: (maker), None; (maker:PATTERN),
+// Some
+fn maker_pattern(name: &str) -> Option<Option<Vec<Piece>>> {
+    if name == MAKER {
+        return Some(None);
+    }
+    let p = name.strip_prefix("(maker:")?.strip_suffix(')')?;
+    Some(Some(pattern(p)?))
+}
+
+// whether `name` is a maker's: (maker) or (maker:PATTERN)
+pub fn is_maker(name: &str) -> bool {
+    maker_pattern(name).is_some()
+}
+
+// the units' name for maker `m` of directory `dir` (its list's, its
+// version's): `dir` itself, for (maker), as it always was; DIR/(maker:P)
+pub(crate) fn maker_key(dir: &str, m: &str) -> String {
+    if m == MAKER {
+        dir.to_string()
+    } else {
+        join(dir, m)
+    }
+}
+
+// maker_key, undone: the directory, and the maker
+fn split_maker_key(key: &str) -> (String, String) {
+    let (d, m) = key.rsplit_once('/').unwrap_or(("", key));
+    if m != MAKER && is_maker(m) {
+        (d.to_string(), m.to_string())
+    } else {
+        (key.to_string(), MAKER.to_string())
+    }
+}
+
+// what a source named so is: the set of makers in its directory (see
+// persist's stat_fp), read by what depends on which maker makes a name
+pub(crate) const MAKERS: &str = "(makers)";
+
+// The makers in directory `real`, the patterned ones first (by name), and
+// (maker) last. Err if two patterns could fit one name, its template's
+// among them (a template or a (maker) with no pattern takes what no
+// pattern does: those two may share a directory, as always).
+pub(crate) fn makers_of(real: &Path) -> Result<Vec<String>, Errno> {
+    let Ok(entries) = fs::read_dir(real) else {
+        return Ok(Vec::new());
+    };
+    let mut makers: Vec<String> = Vec::new();
+    let mut template: Option<String> = None;
+    for e in entries.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if !e.path().is_dir() {
+            continue;
+        }
+        if is_maker(&name) {
+            makers.push(name);
+        } else if name.starts_with("(maker:") {
+            say!(
+                "makerfs: {}/{name}: not a maker: its pattern isn't one (see DESIGN, The tree)",
+                real.display()
+            );
+        } else if template_var(&name).is_some() {
+            template = Some(name);
+        }
+    }
+    makers.sort_by_key(|m| (m == MAKER, m.clone()));
+    let mut patterned: Vec<(&str, Vec<Piece>)> = makers
+        .iter()
+        .filter_map(|m| Some((m.as_str(), maker_pattern(m)??)))
+        .collect();
+    if let Some(t) = &template
+        && let Some((_, Some(p))) = template_parts(t)
+    {
+        patterned.push((t, p));
+    }
+    for (i, (a, pa)) in patterned.iter().enumerate() {
+        for (b, pb) in &patterned[i + 1..] {
+            if overlap(pa, pb) {
+                say!(
+                    "makerfs: {}: {a} and {b} could both take a name: one may (see DESIGN, The tree)",
+                    real.display()
+                );
+                return Err(Errno::EIO);
+            }
+        }
+    }
+    Ok(makers)
+}
+
+// which of `makers` (as makers_of gives them) makes `name`: the one whose
+// pattern fits it, or else (maker), if there's one
+pub(crate) fn maker_for<'a>(makers: &'a [String], name: &str) -> Option<&'a str> {
+    let chars: Vec<char> = name.chars().collect();
+    makers
+        .iter()
+        .find(|m| match maker_pattern(m) {
+            Some(Some(p)) => fits(&p, &chars),
+            Some(None) => true,
+            None => false,
+        })
+        .map(|m| m.as_str())
+}
+
+// whether some name fits both `a` and `b`: the two walked side by side,
+// each piece a step (its character taken) and, if it may be left out or
+// repeated, a step back to itself or past it
+fn overlap(a: &[Piece], b: &[Piece]) -> bool {
+    // (each as steps: X+ is X then X*)
+    let steps = |p: &[Piece]| -> Vec<(Class, bool)> {
+        let mut s = Vec::new();
+        for x in p {
+            if x.min == 1 {
+                s.push((x.class, false));
+            }
+            if x.more {
+                s.push((x.class, true));
+            }
+        }
+        s
+    };
+    let (a, b) = (steps(a), steps(b));
+    // (past every X* from i)
+    let skip = |s: &[(Class, bool)], i: usize| -> Vec<usize> {
+        let mut out = vec![i];
+        let mut j = i;
+        while j < s.len() && s[j].1 {
+            j += 1;
+            out.push(j);
+        }
+        out
+    };
+    let mut seen = HashSet::new();
+    let mut todo = vec![(0usize, 0usize)];
+    while let Some((i, j)) = todo.pop() {
+        for i in skip(&a, i) {
+            for j in skip(&b, j) {
+                if !seen.insert((i, j)) {
+                    continue;
+                }
+                if i == a.len() && j == b.len() {
+                    return true;
+                }
+                if i < a.len() && j < b.len() && a[i].0.meets(b[j].0) {
+                    let ni = if a[i].1 { i } else { i + 1 };
+                    let nj = if b[j].1 { j } else { j + 1 };
+                    todo.push((ni, nj));
+                }
+            }
+        }
+    }
+    false
+}
+
+impl Class {
+    // whether some character is in both
+    fn meets(self, other: Class) -> bool {
+        match (self, other) {
+            (Class::Is(x), o) | (o, Class::Is(x)) => o.has(x),
+            // (each class: ASCII, so its characters are few)
+            _ => (0u8..128).any(|c| self.has(c as char) && other.has(c as char)),
+        }
+    }
+}
+
+// whether all of `name` fits all of pattern `p`
+fn fits(p: &[Piece], name: &[char]) -> bool {
+    let Some((first, rest)) = p.split_first() else {
+        return name.is_empty();
+    };
+    // (as many as it takes, longest first: a name is short, a pattern too)
+    let n = name.iter().take_while(|&&c| first.class.has(c)).count();
+    let most = if first.more { n } else { n.min(1) };
+    (first.min..=most).rev().any(|k| fits(rest, &name[k..]))
 }
 
 // the template in directory `real`, if it has one (two is an error)
@@ -935,6 +1213,17 @@ pub(crate) fn template_of(real: &Path) -> Result<Option<String>, Errno> {
     let mut found: Option<String> = None;
     for e in entries.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
+        if name.starts_with('<')
+            && name.ends_with('>')
+            && name.contains(':')
+            && template_var(&name).is_none()
+            && e.path().is_dir()
+        {
+            say!(
+                "makerfs: {}/{name}: not a template: its pattern isn't one (see DESIGN, The tree)",
+                real.display()
+            );
+        }
         if template_var(&name).is_some() && e.path().is_dir() {
             if let Some(other) = &found {
                 say!(
@@ -974,7 +1263,8 @@ fn given_name(n: &str) -> bool {
         && n != "."
         && n != ".."
         && !n.contains('/')
-        && n != MAKER
+        && !is_maker(n)
+        && n != MAKERS
         && template_var(n).is_none()
 }
 
@@ -1030,7 +1320,10 @@ fn shown(key: &Key) -> String {
         Key::Names(d) => format!("{}/ (its template's instances)", d),
         Key::Source(p) | Key::Made(p) => p.clone(),
         Key::Clock(n) => format!(".clock/{n}"),
-        Key::Version(d) => format!("{} (its maker's version)", join(d, MAKER)),
+        Key::Version(d) => {
+            let (d, m) = split_maker_key(d);
+            format!("{} (its maker's version)", join(&d, &m))
+        }
     }
 }
 
@@ -2671,18 +2964,24 @@ impl Inner {
         self.child_as(view, &loc, dir, name, false).await
     }
 
-    // directory `dir`'s maker's names, from its list, with what each is
-    // (empty if it lists none)
+    // directory `dir`'s makers' names, from their lists, with what each
+    // is (empty if they list none)
     async fn listed(
         &self,
         view: Option<TxId>,
         dir: &str,
+        makers: &[String],
     ) -> Result<Vec<(FileType, String)>, Errno> {
-        self.listed_as(view, dir, true).await
+        let mut all = Vec::new();
+        for m in makers {
+            all.extend(self.listed_as(view, &maker_key(dir, m), true).await?);
+        }
+        Ok(all)
     }
 
-    // ... read by `view` if `record`, else brought up to date on its
-    // behalf (waiting as it would: a cycle is still found)
+    // one maker's (`key`, as maker_key gives it), read by `view` if
+    // `record`, else brought up to date on its behalf (waiting as it
+    // would: a cycle is still found)
     async fn listed_as(
         &self,
         view: Option<TxId>,
@@ -2733,13 +3032,18 @@ impl Inner {
     // product's directory never changes once it's there; one that isn't
     // there (a product not made yet) isn't kept.
     fn computed(&self, loc: &Loc) -> Result<(bool, Option<String>), Errno> {
+        let s = self.shape(loc)?;
+        Ok((!s.0.is_empty(), s.1))
+    }
+
+    fn shape(&self, loc: &Loc) -> Result<Shape, Errno> {
         if loc.raw {
-            return Ok((false, None));
+            return Ok((Vec::new(), None));
         }
         if let Some(s) = self.shapes.read().unwrap().get(&loc.real) {
             return Ok(s.clone());
         }
-        let s = (loc.real.join(MAKER).is_dir(), template_of(&loc.real)?);
+        let s = (makers_of(&loc.real)?, template_of(&loc.real)?);
         if loc.real.is_dir() {
             self.shapes
                 .write()
@@ -2807,13 +3111,14 @@ impl Inner {
         let p = self.node(parent)?;
         let loc = self.resolve(p.view, &p.path).await.ok()?;
         let (_, template) = self.computed(&loc).ok()?;
-        if !takes_mkdir(&loc.real, &template?) {
+        let template = template?;
+        if !takes_mkdir(&loc.real, &template) {
             return None;
         }
         if p.view.is_some() {
             return Some(Err(Errno::EROFS));
         }
-        if !given_name(name) {
+        if !given_name(name) || !fits_template(&template, name) {
             return Some(Err(Errno::EINVAL));
         }
         if self.child(None, &loc, &p.path, name).await.is_ok() {
@@ -2906,7 +3211,7 @@ impl Inner {
         if !loc.real.is_dir() {
             return Err(Errno::ENOTDIR);
         }
-        let (maker, template) = self.computed(loc)?;
+        let (makers, template) = self.shape(loc)?;
         let templated = template.is_some();
         if let Some(l) = self.own(view, loc, name).await? {
             return Ok(l);
@@ -2946,14 +3251,16 @@ impl Inner {
                 pending: None,
             });
         }
-        if maker {
+        // (the one maker that makes it, if any: only its list says)
+        if let Some(m) = maker_for(&makers, name) {
+            let mkey = maker_key(dir, m);
             let u = {
                 let mut st = self.lock();
                 self.unit(&mut st, Key::Child(dir.to_string(), name.to_string()))
             };
             if !make {
                 let Some(kind) = self
-                    .listed(view, dir)
+                    .listed_as(view, &mkey, true)
                     .await?
                     .into_iter()
                     .find(|(_, n)| n == name)
@@ -2983,12 +3290,12 @@ impl Inner {
             // longer makes, which its production says. But what's told
             // it isn't there depends on the list: see absent.)
             if !self
-                .listed_as(view, dir, false)
+                .listed_as(view, &mkey, false)
                 .await?
                 .iter()
                 .any(|(_, n)| n == name)
             {
-                self.absent(view, dir, templated, true).await?;
+                self.absent(view, dir, templated, Some(&mkey)).await?;
                 return Err(Errno::ENOENT);
             }
             if self.demand(view, u).await? == ABSENT {
@@ -2998,7 +3305,7 @@ impl Inner {
             l.vars = loc.vars.clone();
             return Ok(l);
         }
-        self.absent(view, dir, templated, false).await?;
+        self.absent(view, dir, templated, None).await?;
         Err(Errno::ENOENT)
     }
 
@@ -3015,7 +3322,7 @@ impl Inner {
         view: Option<TxId>,
         dir: &str,
         template: bool,
-        maker: bool,
+        maker: Option<&str>,
     ) -> Result<(), Errno> {
         if view.is_none() {
             return Ok(());
@@ -3024,8 +3331,9 @@ impl Inner {
             self.names_as(view, dir, true).await?;
             self.made_as(view, dir, true).await?;
         }
-        if maker {
-            self.listed_as(view, dir, true).await?;
+        // (the list of the maker that would make it: see maker_key)
+        if let Some(k) = maker {
+            self.listed_as(view, k, true).await?;
         }
         Ok(())
     }
@@ -3056,7 +3364,7 @@ impl Inner {
         }
         // (a maker's own files are just files: a template among them is
         // one it copies somewhere)
-        let raw = loc.raw || template_var(name).is_some() || name == MAKER;
+        let raw = loc.raw || template_var(name).is_some() || is_maker(name);
         Ok(Some(Loc {
             real,
             owner,
@@ -3199,11 +3507,19 @@ impl Inner {
         u: UnitId,
         key: &Key,
     ) -> Result<(bool, bool, Option<String>), Failure> {
-        let (dir, name, verb) = match key {
-            Key::Child(d, n) => (d.clone(), Some(n.clone()), "produce"),
-            Key::List(d) => (d.clone(), None, "list"),
-            Key::Names(d) => (d.clone(), None, "names"),
-            Key::Version(d) => (d.clone(), None, "version"),
+        // (which maker: a list's and a version's say; a product's is the
+        // one its name goes to, found below)
+        let (dir, name, verb, which) = match key {
+            Key::Child(d, n) => (d.clone(), Some(n.clone()), "produce", None),
+            Key::List(k) => {
+                let (d, m) = split_maker_key(k);
+                (d, None, "list", Some(m))
+            }
+            Key::Names(d) => (d.clone(), None, "names", Some(MAKER.to_string())),
+            Key::Version(k) => {
+                let (d, m) = split_maker_key(k);
+                (d, None, "version", Some(m))
+            }
             Key::Source(_) | Key::Clock(_) | Key::Made(_) => {
                 return Err(Failure::maker("a source isn't produced"));
             }
@@ -3233,14 +3549,47 @@ impl Inner {
                 join(&dir, &tp)
             };
         }
-        let maker = maker_dir.0.join(MAKER);
+        // (the directory's makers, as people have them: which takes a
+        // name. A template's names are asked of its (maker) alone.)
+        let makers = if verb == "names" {
+            Vec::new()
+        } else {
+            self.shape(&at)
+                .map_err(|_| Failure::maker("two of its makers' patterns overlap"))?
+                .0
+        };
+        let which = match which {
+            Some(m) => m,
+            None => {
+                let n = name.as_deref().unwrap_or_default();
+                maker_for(&makers, n)
+                    .ok_or_else(|| Failure::maker("no maker's pattern takes it"))?
+                    .to_string()
+            }
+        };
+        let maker = maker_dir.0.join(&which);
         if verb == "version" {
             // (its version reads the maker's files: all of (maker)/)
-            self.read_maker(t, &at, &join(&maker_dir.1, MAKER), &maker);
+            self.read_maker(t, &at, &join(&maker_dir.1, &which), &maker);
         } else {
             // (what a production reads of its maker: its version, so an edit
             // that keeps it remakes nothing; see Key::Version)
-            self.read_version(t, version_dir).await?;
+            self.read_version(t, maker_key(&version_dir, &which))
+                .await?;
+        }
+        // (and, where (maker) makes what no pattern takes, which makers
+        // there are: a (maker:PATTERN) added takes its names from it, and
+        // what it made of them is made again, by the new one. Its list
+        // too, which may no longer have them.)
+        if verb != "names"
+            && verb != "version"
+            && which == MAKER
+            && at.owner == Owner::People
+            && let Some(tree) = &at.tree
+        {
+            let mut st = self.lock();
+            let s = self.unit(&mut st, Key::Source(join(tree, MAKERS)));
+            st.core.read_by(t, s);
         }
 
         let tmp = self.store.join("tmp").join(t.to_string());
@@ -3316,6 +3665,22 @@ impl Inner {
             };
             fs::write(out.join(LIST), text).map_err(Failure::machine)?;
         } else if name.is_none() {
+            // (a maker lists only what it makes: a name another maker's
+            // pattern takes, or its own doesn't, fails its list)
+            if verb == "list"
+                && let Some(n) = listed
+                    .iter()
+                    .map(|l| listed_name(l.trim()).1)
+                    .find(|n| given_name(n) && maker_for(&makers, n) != Some(which.as_str()))
+            {
+                let why = match maker_for(&makers, &n) {
+                    Some(other) => format!("it lists {n:?}, which {other} makes"),
+                    None => format!("it lists {n:?}, which its pattern doesn't take"),
+                };
+                let _ = err.lock().unwrap().line(&why);
+                let _ = remove_tree(&tmp);
+                return Err(Failure::maker(format!("{why} (in {})", err_path.display())));
+            }
             let mut names: Vec<String> = Vec::new();
             for line in listed {
                 let n = line.trim();
@@ -3884,7 +4249,7 @@ impl Inner {
             };
             names.push((kind, e.file_name().to_string_lossy().into_owned()));
         }
-        let (maker, template) = self.computed(&loc)?;
+        let (makers, template) = self.shape(&loc)?;
         if template.is_some() {
             for n in self
                 .names(view, path)
@@ -3895,9 +4260,7 @@ impl Inner {
                 names.push((FileType::Directory, n));
             }
         }
-        if maker {
-            names.extend(self.listed(view, path).await?);
-        }
+        names.extend(self.listed(view, path, &makers).await?);
         let mut seen = std::collections::HashSet::new();
         names.retain(|(_, n)| seen.insert(n.clone()));
         Ok(names)
@@ -3920,7 +4283,7 @@ impl Inner {
         // maker's: only a maker or a template may be made there)
         let (maker, template) = self.computed(&loc)?;
         let ours =
-            name == MAKER || template_var(name).is_some() || fs::symlink_metadata(&real).is_ok();
+            is_maker(name) || template_var(name).is_some() || fs::symlink_metadata(&real).is_ok();
         if (maker || template.is_some()) && !ours {
             return Err(Errno::EROFS);
         }
@@ -4028,6 +4391,15 @@ impl Inner {
             let mut st = self.lock();
             let u = self.unit(&mut st, Key::Source(rel.to_string()));
             self.bump(&mut st, u, true);
+        }
+        // (a maker made, removed or renamed: its directory's makers too)
+        let (d, n) = rel.rsplit_once('/').unwrap_or(("", rel));
+        if is_maker(n) {
+            let mut st = self.lock();
+            let k = Key::Source(join(d, MAKERS));
+            if let Some(&u) = st.ids.get(&k) {
+                self.bump(&mut st, u, true);
+            }
         }
     }
 }
@@ -4566,5 +4938,124 @@ mod same_file_tests {
         std::fs::write(&b, b"smalL").unwrap();
         assert!(!same_file(&a, &b, 5).unwrap());
         std::fs::remove_dir_all(&d).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod pattern_tests {
+    use super::{fits_template, template_var};
+
+    #[test]
+    fn a_template_name_gives_its_variable() {
+        assert_eq!(template_var("<run>"), Some("run"));
+        assert_eq!(template_var("<run:999>"), Some("run"));
+        assert_eq!(template_var("<team:c+>"), Some("team"));
+        assert_eq!(template_var("<Run:999>"), None);
+        assert_eq!(template_var("run"), None);
+    }
+
+    #[test]
+    fn a_bad_pattern_is_no_template() {
+        for t in ["<run:>", "<run:*9>", "<run:9**>", "<run:9+*>", "<run:9\\>"] {
+            assert_eq!(template_var(t), None, "{t}");
+        }
+    }
+
+    #[test]
+    fn a_name_fits_its_template_whole() {
+        let yes = |t: &str, n: &str| assert!(fits_template(t, n), "{n} fits {t}");
+        let no = |t: &str, n: &str| assert!(!fits_template(t, n), "{n} doesn't fit {t}");
+        yes("<team>", ".git");
+        yes("<run:999>", "042");
+        no("<run:999>", "42");
+        no("<run:999>", "0420");
+        yes("<run:9+>", "7");
+        yes("<run:9+>", "0420");
+        no("<run:9+>", "");
+        no("<run:9+>", "abc");
+        yes("<x:7>", "7");
+        no("<x:7>", "8");
+        yes("<x:f+>", "3fa9c0");
+        no("<x:f+>", "3FA9C0");
+        yes("<x:F+>", "3FA9C0");
+        yes("<team:c+>", "red");
+        no("<team:c+>", "Red");
+        no("<team:c+>", ".git");
+        yes("<x:Cc*>", "Red");
+        yes("<hw:hw9+>", "hw12");
+        no("<hw:hw9+>", "hw");
+        no("<hw:hw9+>", "HW1");
+        // (literals: escaped, or not a symbol)
+        yes("<lab:\\case9>", "case3");
+        no("<lab:\\case9>", "cxse3");
+        yes("<x:a-9>", "a-3");
+        yes("<x:\\9\\+>", "9+");
+        yes("<x:\\**>", "***");
+        yes("<x:\\**>", "");
+        // (longest first, but backtracking: c* leaves the last c's letter)
+        yes("<x:c*c9>", "abc1");
+        yes("<x:9*9>", "1");
+        yes("<x:é+>", "éé");
+    }
+}
+
+#[cfg(test)]
+mod maker_pattern_tests {
+    use super::{maker_for, maker_key, overlap, pattern, split_maker_key};
+
+    fn ov(a: &str, b: &str) -> bool {
+        overlap(&pattern(a).unwrap(), &pattern(b).unwrap())
+    }
+
+    #[test]
+    fn overlapping_patterns_are_found() {
+        assert!(ov("ccc", "c+"));
+        assert!(ov("c+", "ccc"));
+        assert!(ov("9*", "99"));
+        assert!(ov("f", "9"));
+        assert!(ov("F+", "f+"));
+        assert!(ov("a9*", "c9"));
+        assert!(ov("x*", "x*y*"));
+        assert!(ov("7", "9"));
+        assert!(!ov("ccc", "99"));
+        assert!(!ov("ccc", "cc"));
+        assert!(!ov("c+", "C+"));
+        assert!(!ov("hw9+", "lab9+"));
+        assert!(!ov("9+", "9+c"));
+        assert!(ov("a*b", "a*c"));
+        assert!(!ov("a*9", "a*C"));
+        assert!(!ov("7", "8"));
+        assert!(!ov("f+", "g"));
+    }
+
+    #[test]
+    fn a_name_goes_to_the_maker_whose_pattern_takes_it() {
+        let makers: Vec<String> = ["(maker:99)", "(maker:ccc)", "(maker)"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(maker_for(&makers, "abc"), Some("(maker:ccc)"));
+        assert_eq!(maker_for(&makers, "42"), Some("(maker:99)"));
+        assert_eq!(maker_for(&makers, "ab"), Some("(maker)"));
+        assert_eq!(maker_for(&makers, "readme.txt"), Some("(maker)"));
+        assert_eq!(maker_for(&makers[..2], "ab"), None);
+    }
+
+    #[test]
+    fn a_makers_key_names_it() {
+        assert_eq!(maker_key("a/b", "(maker)"), "a/b");
+        assert_eq!(maker_key("a/b", "(maker:99)"), "a/b/(maker:99)");
+        assert_eq!(maker_key("", "(maker:99)"), "(maker:99)");
+        for (d, m) in [
+            ("a/b", "(maker)"),
+            ("a/b", "(maker:99)"),
+            ("", "(maker:c+)"),
+            ("", "(maker)"),
+        ] {
+            assert_eq!(
+                split_maker_key(&maker_key(d, m)),
+                (d.to_string(), m.to_string())
+            );
+        }
     }
 }

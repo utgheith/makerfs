@@ -48,12 +48,15 @@ The key ideas:
 
 - **Files are made when they're read.** A directory holding `(maker)/`
   has its files made by its maker, a Python class in
-  `(maker)/maker.py`.
+  `(maker)/maker.py`. A directory may have several, each taking the names
+  its pattern fits: `(maker:99)` makes the two-digit names, `(maker)`
+  the rest.
 - **What a production reads is recorded.** A file is made again only
   when something its production read has changed.
 - **Templates.** A directory named `<NAME>` is a template: its parent has
   one directory per instance, each built from it, with `$NAME` set for
-  its makers.
+  its makers. `<NAME:PATTERN>` also says what an instance's name looks
+  like, as in `<run:999>`: three digits (see DESIGN, The tree).
 - **Versions.** A maker can say its version (a classmethod `version()`,
   a number its author raises when what it makes changes). Then an edit
   that keeps the number remakes nothing. Without one, any edit to the

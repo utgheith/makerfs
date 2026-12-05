@@ -5,7 +5,7 @@
 #   names        (in teams/) each line's first word
 #   members.txt  the rest of its line, sorted, a line each (by sort, a
 #                program run: its production's log has the command line)
-#   first@       a link to its first run, runs/0 (made or not)
+#   first@       a link to its first run, runs/000 (made or not)
 import makerfs
 from makerfs import MountPath
 
@@ -40,4 +40,4 @@ class Team(makerfs.Maker):
                 r = await self.req.run(["sort", given], cwd=self.req.scratch(), say=True)
                 self.req.out(name).write_bytes(r.stdout)
             case "first":
-                self.req.out(name).symlink_to("runs/0")
+                self.req.out(name).symlink_to("runs/000")

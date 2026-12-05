@@ -64,7 +64,7 @@ def duration(secs: float) -> str:
 
 
 # a template's name, as makerfs has them (see template_var in src/fs.rs)
-TEMPLATE = re.compile(r"<[a-z][a-z0-9_]*>")
+TEMPLATE = re.compile(r"<[a-z][a-z0-9_]*(:[^/]+)?>")
 # (an instance's color, what a maker said's, a description's, and back)
 SHOWN, SAID, ABOUT, PLAIN = "\x1b[1;36m", "\x1b[1;33m", "\x1b[1;32m", "\x1b[0m"
 SAD, HAPPY = "\x1b[1;31m", "\x1b[1;32m"

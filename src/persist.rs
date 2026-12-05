@@ -58,6 +58,22 @@ pub fn hash_file(p: &Path) -> io::Result<u64> {
 
 // what `p` looks like, cheaply (a file's hash isn't computed)
 pub fn stat_fp(p: &Path) -> Fp {
+    // (DIR/(makers), no file: which makers DIR has, by name; see fs's
+    // MAKERS)
+    if p.file_name().is_some_and(|n| n == crate::fs::MAKERS)
+        && let Some(d) = p.parent()
+    {
+        let mut makers: Vec<String> = fs::read_dir(d)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.path().is_dir())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| crate::fs::is_maker(n))
+            .collect();
+        makers.sort();
+        return names_fp(&makers);
+    }
     let Ok(m) = fs::symlink_metadata(p) else {
         return Fp::Absent;
     };

@@ -1,4 +1,4 @@
-# teams/<team>/runs/<n>/: a run of a team, $n. Its maker has a file named
+# teams/<team>/runs/<n:999>/: a run of a team, $n. Its maker has a file named
 # mkdir: there are only the runs people make (mkdir), and rmdir removes one.
 #
 #   outcome   pass, if the team has two members or more, else fail: the

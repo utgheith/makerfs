@@ -20,7 +20,10 @@
 // set never names a unit that's gone). A source is kept only so: one no
 // kept product read is made again, as any is, if it's read.
 
-use crate::fs::{Key, LIST, MADE, MAKER, read_made, template_of, template_var};
+use crate::fs::{
+    Key, LIST, MADE, is_maker, maker_for, maker_key, makers_of, read_made, template_of,
+    template_var,
+};
 use crate::persist::Snapshot;
 use crate::verified_core::{ABSENT, Status};
 use std::collections::{HashMap, HashSet};
@@ -104,7 +107,7 @@ impl<'a> Walk<'a> {
     fn child(&mut self, dir: &str, real: &Path, raw: bool, name: &str) -> Reach {
         let at = real.join(name);
         if std::fs::symlink_metadata(&at).is_ok() {
-            return Reach::Yes(at, raw || template_var(name).is_some() || name == MAKER);
+            return Reach::Yes(at, raw || template_var(name).is_some() || is_maker(name));
         }
         if raw {
             return Reach::No;
@@ -125,8 +128,11 @@ impl<'a> Walk<'a> {
             },
             Ok(None) => {}
         }
-        if real.join(MAKER).is_dir() {
-            match self.list(Key::List(dir.to_string())) {
+        let Ok(makers) = makers_of(real) else {
+            return Reach::Unknown;
+        };
+        if let Some(m) = maker_for(&makers, name) {
+            match self.list(Key::List(maker_key(dir, m))) {
                 None => return Reach::Unknown,
                 Some(listed) if listed.contains(name) => {
                     let Some(&u) = self

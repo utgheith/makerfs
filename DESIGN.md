@@ -32,6 +32,48 @@ The file system starts as an ordinary, partly filled tree.
   `courses/os101/projects/p1/` both `course` (`/courses/os101`) and
   `project` (`/courses/os101/projects/p1`).
   A directory has at most one template.
+- A template may say what its instances' names look like:
+  `<NAME:PATTERN>`, as `<run:999>` (three digits) or `<team:c+>`
+  (lowercase letters). It governs the names people make: `mkdir` of a
+  name it doesn't fit is refused (`EINVAL`). What the maker's `names`
+  gives, and what a lookup finds, are as they are. The pattern is as
+  simple as a COBOL `PIC`, so it means the same in every language
+  (regex dialects differ: `\d`, anchoring, ...). Each character stands
+  for one of the name's:
+
+  | | |
+  |---|---|
+  | `9` | a decimal digit |
+  | `7` | an octal digit |
+  | `f` / `F` | a lowercase / uppercase hex digit |
+  | `c` / `C` | a lowercase / uppercase letter |
+  | `\x` | the character x itself |
+  | any other | itself |
+  | `*` / `+` after one | it 0 / 1 or more times |
+
+  Letters and digits are ASCII. The pattern fits the whole name:
+  `<hw:hw9+>` takes `hw1` and `hw12`, not `hw` or `HW1`; a literal 9,
+  7, f, F, c or C is escaped: `<lab:\case9>` takes `case3`. A
+  directory named like a template whose pattern isn't one (`<run:*9>`,
+  a `*` with nothing to repeat) is a plain directory, and makerfs says
+  so.
+- A directory may have several makers, each with the same kind of
+  pattern: `(maker:ccc)` makes the names of three lowercase letters,
+  `(maker:99)` those of two digits, and `(maker)`, if there is one, the
+  rest. Each has its own code and its own version, so an edit to one
+  remakes only what it makes. The directory's names are all their lists
+  together, and a lookup asks only the maker its name goes to.
+  - Two patterns that could fit one name are an error, found when the
+    directory is read: which maker makes a name never depends on an
+    order. A template's pattern counts too; a `(maker)` and a template
+    with no pattern take what's left, as always, and may share a
+    directory.
+  - A maker lists only what it makes: a name its pattern doesn't fit,
+    or that another maker's does, fails its list, and its log says
+    which.
+  - What `(maker)` makes depends on which makers there are, so it reads
+    them (`DIR/(makers)`, a source that's no file): a `(maker:PATTERN)`
+    added takes its names, and they're made again by it.
 - A template whose maker has a file named `mkdir` also takes instances
   people make: `mkdir DIR/NAME` makes NAME an instance, and `rmdir`
   undoes it. That's how to ask for something that has no name until
@@ -584,8 +626,9 @@ These are deliberate, so the prototype stays small:
   (read locks held until commit) comes later.
 - **Directory listings of source directories aren't tracked.** A maker's
   `list` and a template's `names` are products and are tracked, but a
-  template or a `(maker)` made by hand while mounted is only seen by
-  what looks the directory up afterwards.
+  template or a maker made by hand while mounted, not through the
+  mount, is only seen by what looks the directory up afterwards (and
+  by `(maker)`'s productions at the next mount: see `DIR/(makers)`).
 - **Sources edited behind the file system's back during a run** aren't
   noticed until the next mount. Edits made between runs are (see
   Persistence).
