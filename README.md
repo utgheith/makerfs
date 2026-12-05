@@ -10,13 +10,15 @@ is a course's autograder.
 
 ## Start here
 
-Pick what fits you best:
-
-| You are... | You want to... | Start at |
-|---|---|---|
-| **A student** | know how your work is graded | [the grader's For students](https://github.com/utgheith/grader/blob/makerfs/README.md#for-students), then [The ideas it's built on](#the-ideas-its-built-on) |
-| **A TA** | find a student's results, run the grader, see why something ran | [the grader's For TAs](https://github.com/utgheith/grader/blob/makerfs/README.md#for-tas) |
-| Anyone else | write makers, run a server, read its data, change the core, or try it on your own project | [Everyone else](#everyone-else) |
+| You want to... | Read |
+|---|---|
+| learn the ideas behind it | [The ideas it's built on](#the-ideas-its-built-on), then [DESIGN.md](DESIGN.md) |
+| try it on your own project | [A first example](#a-first-example), [Quick start](#quick-start), then [DESIGN.md](DESIGN.md) |
+| write or change makers | [A first example](#a-first-example), [The maker protocol](DESIGN.md#the-maker-protocol), [In the mount](#in-the-mount), [mdeps](#mdeps-what-a-product-was-made-from), [Testing](#testing) |
+| run makerfs on a server | [Building](#building), [Keeping a mount up for good](#keeping-a-mount-up-for-good), [mpod](#mpod-run-a-script-on-the-mount-in-a-container), [mzfs](#mzfs-a-zfs-file-system-for-a-workspace), [Settings](#settings) |
+| read its data from another program | [Formats and their bindings](#formats-and-their-bindings), [The workspace](#the-workspace) |
+| change the core | [DESIGN.md](DESIGN.md), [Structure, and verification](DESIGN.md#structure-and-verification), [Testing](#testing), [Contributing](#contributing) |
+| know how a course's work is graded, or run the grader | the [grader](https://github.com/utgheith/grader/blob/makerfs/README.md)'s own README (see [The grader](#the-grader)) |
 
 Everyone is welcome to send a pull request: see
 [Contributing](#contributing).
@@ -40,16 +42,6 @@ shows up in makerfs, and where to read more:
 
 A good way in: read the [greetings example](#a-first-example) below,
 then [DESIGN.md](DESIGN.md) from the top.
-
-## Everyone else
-
-| You want to... | Read |
-|---|---|
-| try it on your own project | [A first example](#a-first-example), [Quick start](#quick-start), then [DESIGN.md](DESIGN.md) |
-| write or change makers | [A first example](#a-first-example), [The maker protocol](DESIGN.md#the-maker-protocol), [In the mount](#in-the-mount), [mdeps](#mdeps-what-a-product-was-made-from), [Testing](#testing) |
-| run makerfs on a server | [Building](#building), [Keeping a mount up for good](#keeping-a-mount-up-for-good), [mpod](#mpod-run-a-script-on-the-mount-in-a-container), [mzfs](#mzfs-a-zfs-file-system-for-a-workspace), [Settings](#settings) |
-| read its data from another program | [Formats and their bindings](#formats-and-their-bindings), [The workspace](#the-workspace) |
-| change the core | [DESIGN.md](DESIGN.md), [Structure, and verification](DESIGN.md#structure-and-verification), [Testing](#testing), [Contributing](#contributing) |
 
 ## A first example
 
@@ -632,17 +624,10 @@ zfs snapshot rp2/MACHINE/ACCOUNT/workspace@before
 ## The grader
 
 The course grader built on makerfs is a repository of its own,
-[grader](https://github.com/utgheith/grader/blob/makerfs) (branch `makerfs`), which has makerfs as a submodule:
-
-- `template/`: its tree, the makers that build a course's courses,
-  projects, submissions and runs from its git server and dropbox.
-- `test/`: its end-to-end tests, on a stand-in server with made-up
-  students.
-- `setup` and `run`: a machine made ready for it, and a round of grading
-  in a container (mpod).
-
-Its design is in [its DESIGN.md](https://github.com/utgheith/grader/blob/makerfs/DESIGN.md), and so is
-[giving it hardware threads of its own](https://github.com/utgheith/grader/blob/makerfs/DESIGN.md#reserving-the-graders-threads).
+[grader](https://github.com/utgheith/grader/blob/makerfs) (branch `makerfs`), with makerfs as a submodule: its tree,
+its tests, and what sets a machine up for it and runs it. Its
+[README](https://github.com/utgheith/grader/blob/makerfs/README.md) is for students and TAs, and its
+[DESIGN.md](https://github.com/utgheith/grader/blob/makerfs/DESIGN.md) is the tree's design.
 
 ## Testing
 
@@ -690,9 +675,9 @@ A good pull request:
   `make schema` (see [Formats](#formats-and-their-bindings)).
 - Updates the README or DESIGN.md when it changes what they say.
 
-Never commit a grader's `config.json`, ssh keys, or anything about real
-students: the repository is public. The grader's tests use a stand-in
-server with made-up students, for this reason.
+Never commit secrets (keys, passwords, a server's settings) or anything
+about real people: the repository is public. The examples and tests use
+made-up names, for this reason.
 
 ## License
 
