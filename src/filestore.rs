@@ -327,7 +327,7 @@ pub struct Batch {
 }
 
 // Where products are, in the store, at their paths (see DESIGN.md's
-// "Products at their paths"): a product at products/DIR/NAME,
+// Persistence, "Products"): a product at products/DIR/NAME,
 // or, if DIR's in a product (a maker in a product), inner/DIR/NAME, so no
 // product's files are another's; a list at lists/DIR/(list)/.list, and a
 // template's instances at lists/DIR/(instances)/.list. A line says which

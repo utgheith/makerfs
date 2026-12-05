@@ -35,8 +35,7 @@ shows up in makerfs, and where to read more:
 | **Dynamic dependency tracking** | What a maker reads is recorded as it runs, not declared up front (unlike a Makefile). | [Transactions](DESIGN.md#transactions) |
 | **File systems in user space** | makerfs is an ordinary program that the kernel asks for files, through FUSE. | [The tree](DESIGN.md#the-tree), [The maker protocol](DESIGN.md#the-maker-protocol) |
 | **Transactions, crash consistency** | A production's output and what it read are committed together; a failed one's output is discarded. | [Transactions](DESIGN.md#transactions), [Persistence](DESIGN.md#persistence) |
-| **Log-structured storage, Merkle trees** | The store's design borrows from LFS (Rosenblum and Ousterhout, 1991) and git's content-addressed objects. | [A git store](DESIGN.md#a-git-store) |
-| **Copy-on-write snapshots** | ZFS snapshots are the store's history: instant, and cheap. | [The store as files, history as snapshots](DESIGN.md#the-store-as-files-history-as-snapshots) |
+| **Copy-on-write snapshots, Merkle trees** | The store is plain files. ZFS, under it, is a copy-on-write tree whose every block is checksummed in its parent (a Merkle tree), so its snapshots, the store's history, are instant and cheap. | [The store as files, history as snapshots](DESIGN.md#the-store-as-files-history-as-snapshots) |
 | **Formal models, model checking** | `model/` describes the core's behavior, and the grader's on it, once, in a small Scala language that both runs (a simulator, and a model checker that explores every state) and prints as [Quint](https://quint-lang.org). Try `scala-cli run model -- --bug shallow` (or `declared`, or `no-cutoff`): the checker finds the shortest way each breaks it. | `model/tracking.scala`, `model/grader.scala` |
 | **Formal verification** | A core property (a version is never reused) is proved with Verus. | [Structure, and verification](DESIGN.md#structure-and-verification) |
 
@@ -633,8 +632,8 @@ its tests, and what sets a machine up for it and runs it. Its
 
 - `cargo test`: the core's unit tests, and the snapshot format's.
 - `tests/run.sh`: mounts a copy of `example/` (in `$TMPDIR`, out of your
-  editor's reach) and checks it end to end, across runs too. Needs git
-  and Python 3.12+. (The grader's own are its repository's.)
+  editor's reach) and checks it end to end, across runs too. Needs
+  Python 3.12+. (The grader's own are its repository's.)
 - `make verify` (`tools/verus-prove.sh`): verifies `src/verified_core.rs`
   with Verus (that a version is never reused: see DESIGN.md). `$VERUS` is
   its binary, of the release `Cargo.toml`'s `vstd` is pinned to.
@@ -653,7 +652,7 @@ Getting started:
 
 1. Read [The ideas it's built on](#the-ideas-its-built-on) and [A first example](#a-first-example),
    then [DESIGN.md](DESIGN.md).
-2. Build it and run the tests (Linux, with FUSE, git and Python 3.12+):
+2. Build it and run the tests (Linux, with FUSE and Python 3.12+):
 
    ```
    make            # build, and the unit tests

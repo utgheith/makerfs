@@ -675,12 +675,12 @@ fn main() {
         );
     }
 
-    let in_git = filestore::has_state(&store);
+    let has_state = filestore::has_state(&store);
     // (its state, as read: the writer's to start from)
     let mut index = None;
     let loaded = if clean {
         None
-    } else if in_git && !prune {
+    } else if has_state && !prune {
         // (loaded when touched: what's read now is what's not loaded)
         let (lazy, read) = filestore::read_lazy(&store).unwrap_or_else(|why| {
             say!("makerfs: reading the store's state: {why}");
@@ -696,13 +696,13 @@ fn main() {
         ) {
             Ok(fs) => Some(fs),
             Err(why) => {
-                say!("makerfs: the store's state, from git: {why}");
+                say!("makerfs: loading the store's state: {why}");
                 std::process::exit(1)
             }
         }
-    } else if in_git {
-        // (all of it, to be pruned; git's to read, and a failure is said,
-        // not started over: what's there is git's)
+    } else if has_state {
+        // (all of it, to be pruned; a failure is said, not started over:
+        // what's there is kept)
         let (snap, read) = filestore::read_state(&store).unwrap_or_else(|why| {
             say!("makerfs: reading the store's state: {why}");
             std::process::exit(1)
@@ -718,7 +718,7 @@ fn main() {
         ) {
             Ok(fs) => Some(fs),
             Err(why) => {
-                say!("makerfs: the store's state, from git: {why}");
+                say!("makerfs: loading the store's state: {why}");
                 std::process::exit(1)
             }
         }

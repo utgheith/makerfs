@@ -350,8 +350,8 @@ class Greetings(makerfs.Maker):
 The store outlives the mount. The next run over the same tree, with the
 same store, starts from what the last one knew.
 
-- **The snapshot.** The store's git repository (`STORE/git`: see "A git
-  store") records every unit: what it is (a
+- **The state.** The store's files (see "The store as files, history as
+  snapshots") record every unit: what it is (a
   source's path, a maker directory and name, a list, a clock), its
   version, its status, its read set and where its product is. The global
   clock is saved too, so versions stay unique across runs. Transactions,
@@ -367,22 +367,22 @@ same store, starts from what the last one knew.
   stale. When only the cheap fields differ, the hash decides, so a
   checkout or a restore that writes the same bytes again isn't a change.
   A source edited behind the file system's back *during* a run is caught
-  too, at the next mount: the snapshot records that it no longer matches.
+  too, at the next mount: the state records that it no longer matches.
 - **Products.** A product lives at its path in the mount, under
-  `STORE/products/` (`inner/` for one in another product, `lists/` for a
-  directory's listing: see "Products at their paths"). One made again
-  that changed is swapped in at once (`RENAME_EXCHANGE`), its swap in an
-  intent log first, and the snapshot is saved at most a second after a
-  change, and at unmount, as a batch for the committer: its commit,
-  after syncfs, is the checkpoint, as LFS writes the data before the
-  inode map that names it, and a swap no commit covered is put back as
-  git has it at the next start. So a crash, of makerfs or of the machine,
-  loses at most the last second's work, and never leaves the snapshot
-  pointing at the wrong bytes, or at bytes that never reached the disk.
-  (Before git, the snapshot was a state file, a checkpoint and a log, and
-  each product a directory of its own, `STORE/u<unit>.<seq>/`, named
-  afresh each time its output changed: a store from then is moved to git
-  at its next start, its products to their paths at the one after.) `STORE/made` (the
+  `STORE/products/` (`inner/` for one in another product, so no product's
+  files are another's; `lists/` for a directory's listing, what its maker
+  or its template's instances last listed). One made again that changed
+  is swapped in at once (`renameat2`, `RENAME_EXCHANGE`), the one it
+  replaced held in `STORE/held/`, and its swap in an intent log
+  (`STORE/swaps`) first. The state is saved at most a second after a
+  change, and at unmount, as a batch: its files written anew, renamed
+  over the old, then the store synced. That save is the checkpoint, as
+  LFS writes the data before the inode map that names it, and a start
+  undoes each swap no save covered, the latest first (shadow paging: the
+  old page freed once the new one's pointer is on disk). So a crash, of
+  makerfs or of the machine, loses at most the last second's work, and
+  never leaves the state pointing at the wrong bytes, or at bytes that
+  never reached the disk. `STORE/made` (the
   instances people made) gets a line per `mkdir` or `rmdir`, appended
   and synced before the change is seen (outside the lock: rewriting it
   whole held up every request, at every one of a runner's `mkdir`s), and
@@ -440,7 +440,7 @@ same store, starts from what the last one knew.
   made), all below it is kept. Then the clocks, and all a marked unit
   read, transitively, so no read set names a unit that's gone (a source
   is kept only so). The rest is dropped, and the units numbered anew,
-  and the next commit is the pruned state; a dropped unit's production log is
+  and the next save is the pruned state; a dropped unit's production log is
   gone, and the products nothing names are set aside with the rest.
   It drops what listings drop: a tree whose listings keep everything
   (every commit a student pushed) keeps everything.
@@ -456,9 +456,8 @@ makerfs is given a workspace, and all else is implicit: `WORKSPACE/tree`
 `WORKSPACE/store.json`, so a tool's given the workspace alone, and finds
 the mount and the store in it (a superblock's role: one place says where
 everything is). The store is a directory of files, and that's all makerfs
-keeps: `src/filestore.rs`. What the git store (below) built in git, a tree
-a directory and its units a blob, is written as files at their paths,
-beside the products and lists, which were at theirs already:
+keeps: `src/filestore.rs`. Each directory's units are written as files
+at their paths, beside the products and lists:
 
 - `WORKSPACE/store.json`: the workspace's superblock, `{"mount_path": PATH,
   "version": [MAJOR, MINOR]}`, its format a Scala case class
@@ -479,19 +478,15 @@ beside the products and lists, which were at theirs already:
   older makerfs of that major can read); one of another major, or with no
   `store.json`, it refuses, and `--clean` starts it over. It's also what
   says a directory is a workspace, so `--clean` empties no other store.
-- `units/DIR/(units)`: DIR's units' lines (the git store's format: a line a
-  unit, its name first); `units/(state)`: the clock, seq and tree.
+- `units/DIR/(units)`: DIR's units' lines (a line a unit, its name
+  first); `units/(state)`: the clock, seq and tree.
 - Each save's batch rewrites the files it changes (written beside, renamed
   over), then syncs the store: the state on disk is a save's, all of it.
 - A product's swap holds the one it replaced in `held/N` till a save covers
   it; a start undoes each swap no save covered, the latest first (shadow
   paging), so each product is as the state on disk has it.
 - No cache: the store's all on disk (ZFS compresses; a sparse file's holes
-  cost nothing). `--cache`, and the cache, went with the git store.
-- A git store, or one before it (a single state file), isn't read: it has
-  no `store.json`. Moving one to files was makerfs's once (gitstore.rs,
-  gone, with the gix crates: in the repository's history); now it's started
-  over.
+  cost nothing).
 
 **History is the file system's, not makerfs's.** On ZFS, a snapshot of the
 store's dataset is instant, costs nothing till what it has changes (the
@@ -515,7 +510,7 @@ zfs list -H -t snapshot -o name -s creation pool/makerfs/workspace |
 (or a tool made for it: sanoid, zfs-auto-snapshot). The store needs a
 dataset of its own (snapshots are a dataset's). Off ZFS (CI, a laptop),
 it's the same store, without history; btrfs's snapshots would do as ZFS's.
-ZFS's dedup (identical products stored once, as git's store did) costs
+ZFS's dedup (identical products stored once) costs
 memory, its table, and is worth measuring before it's on; compression and
 snapshots get most of it.
 
@@ -536,347 +531,6 @@ A commit cost the store's size, not what changed, by its CLI or (the last
 but one) as a library; and sl read the tree while makerfs changed it, so a
 commit wasn't a snapshot. A ZFS snapshot is both: instant, and of one
 instant.
-
-## A git store
-
-(The store as it was before files, above. Removed: a store of its, with
-no `store.json`, is refused, and started over with `--clean`.)
-
-Built, and the only store now (what follows is the plan, then how it was
-built: a prototype, `--git`, beside the state file, then the state, then
-the only one, `--git` gone). The store, before, was a directory per
-product and a snapshot naming them. The plan keeps what that gets right (a crash loses
-at most the last batch, and never points at bytes that aren't on disk)
-and makes the store a git repository: content-addressed, so a product
-made again the same, or the same under many names, is stored once; with
-history; and readable with git's own tools. Each piece is an old idea,
-and is named for it here, and in the code:
-
-- **A content-addressed, copy-on-write tree** (git's Merkle DAG). The
-  repository's tree is the mount's: a directory is a tree, a product a
-  blob or a tree, each named by its hash, so identical ones are one.
-  Nothing's written over: a change writes new objects, and new trees up
-  to the root.
-- **`(maker)/` in every directory**, makerfs's by its name already, so
-  always a special case, with two directories:
-  - `user/`: what's in the `(maker)/` the mount shows, if anything (a
-    tree's maker, or one in a product's contents);
-  - `makerfs/`: makerfs's data for the directory, and what git can't
-    hold: a `.git/` (git refuses the name inside a tree), as
-    `makerfs/dot-git/`; a mode that isn't 644 or 755 (a key, 600);
-    FIFOs and the like; the product's time.
-
-  So no directory is empty (git can't hold one), and content never
-  meets makerfs's names. What git does keep is what makerfs compares to
-  tell a production changed (types, the executable bit, links' targets,
-  bytes, names: `same_tree`), so nothing a product is, to makerfs, is
-  lost; times aren't kept (a product's files get its time), nor hard
-  links (copies), nor owners.
-- **Big files outside the object database, sparse** (git LFS's pointers,
-  with holes kept). git reads a blob whole into memory, but for a loose
-  one (libgit2; gix, none), and packs any over `core.bigFileThreshold`:
-  a test's 5G sparse file would be 5G of memory a read. So a file over a
-  limit (64M, say) is a file of its own, named by its hash, written
-  sparse (blocks of zeros skipped, `set_len` at the end), with a pointer
-  in git, as LFS's; checked out by a sparse copy, or a reflink. (Measured:
-  a packed 1G blob, 16K of data, read whole by either library, 1G of
-  memory; written sparse, 16K on disk, the same bytes.)
-- **An append-only log** (Rosenblum and Ousterhout's LFS, 1991): a
-  batch's objects are a pack of their own, appended, never changed;
-  libgit2 writes one directly, so it's a file a batch, not a file an
-  object.
-- **Packs merged** (git repack --geometric=2's policy; an LSM tree's
-  compaction). A pack a batch, never merged, is a pack a second: a
-  night's run made 33,413, and gix opens at most 2^15-1, so the store
-  couldn't be read; and every lookup asks each pack's index. So after a
-  commit the smallest packs are merged into one where they break a
-  geometric progression (each at least twice the one below), which keeps
-  about log2 of the store's size of them, and copies an object about that
-  many times in all. A start with more than 1,000 (a store from before)
-  merges them all first, a thousand at a time (each pack is two maps, and
-  a process has at most 65,530), reading each with its own index, as
-  gix's object database won't open them: that night's, 529M, in 39s.
-  And gix writes a `.keep` with each pack, for its writer to remove once
-  a ref names it, which makerfs didn't: every pack was kept, and `git gc`
-  and `git repack` leave kept packs alone. It's removed after the ref
-  now, and a start removes what's left.
-- **A cache on disk** (LFS's segment buffer and cache): what's made is
-  served from its files, as now, and goes into git behind, off the path
-  of a read; the snapshot says what's in git yet. What's not been read
-  in a while is evicted, and made from git again when it is (`cat-file`,
-  written sparse).
-- **Commits in batches** (ZFS's transaction groups; WAFL, 1994): one
-  commit a batch (a second, as the snapshot now), not a production,
-  because of **the wandering tree**: a change rewrites every tree on its
-  path to the root, and some are wide (a course's 5,000 students: 200K
-  a rewrite). A batch writes each dirty tree once, however many changes
-  are below it.
-- **The ref, last, as the root pointer** (ZFS's uberblock): objects
-  written without fsync, then `syncfs`, then the ref, atomically. A crash
-  leaves the old commit or the new, never one naming what isn't on disk;
-  and what's past the last ref, in packs, could be rolled forward (LFS's
-  roll-forward), not lost.
-- **Full history.** A batch's commit's parent is the last one, so every
-  state is kept, and `git log` and `git diff` show what changed when.
-  The plan was little history: every kept root keeps its trees, and a
-  commit each second, kept, was guessed to be a new 200K tree each
-  second, gigabytes a day. Measured, it isn't: a grader's store, 13,606
-  batches, had 124M of old states of 347M of packs, 9K a batch, as a
-  batch rewrites only the trees on its changes' paths, and an unchanged
-  wide tree is shared. (The old states were on disk anyway, unreachable,
-  with no cleaner.) What history costs instead: nothing kept is garbage,
-  so `git gc` frees only what no commit names; and data dropped from the
-  state (a student's) stays in the history, till it's rewritten.
-- **A virtual checkout, with no index** (Sapling's EdenFS; and
-  Jujutsu's, jj's, working-copy commit). `STORE/products/` is a sparse
-  working tree of the last commit, behind a FUSE mount, as EdenFS's
-  checkout is: a file's contents are fetched from the object store when
-  first read (here, a product the cache evicted, checked out from git),
-  trees are loaded when used (here, units: loaded when touched, below),
-  and what changed is known without a scan, because every change goes
-  through the file system (EdenFS's journal and overlay; here,
-  `STORE/swaps`, and the units). So git's index, a stat a file, hundreds
-  of thousands, isn't needed: what `sl status` gets from EdenFS. As in
-  jj, nothing is staged: what's there is what the next commit is, ahead
-  of git by at most a batch. Where it stops: EdenFS's writes are a
-  user's, kept in its overlay till they commit; here they're makers',
-  committed by makerfs, a batch at a time. And history: kept, as both
-  keep it (jj's operation log, Sapling's commits), a commit a batch
-  (above).
-- **A cleaner** (LFS's; `git gc`, repack): what nothing reaches is
-  removed, and packs are merged. With full history, that's what no
-  commit names: what `--prune` drops stays in the history, so the store
-  grows without end unless history is cut, or rewritten. Not built:
-  `git gc` is it, but for two things. A pack's written before the ref
-  names it, so run live it needs a grace period (`--prune=1.hour.ago`;
-  `--prune=now` only with makerfs stopped). And the big files are
-  outside git's objects: a sweep of its own removes those no pointer in
-  a commit names (as `git lfs prune` does).
-
-Where the analogy stops: LFS logged everything for the disk's sake, to
-write in order; here it's for sharing, history and git's tools. And on
-ZFS it's a log on a log: ZFS is already a copy-on-write tree committed in
-transaction groups, so some of the work is done twice, as a database's
-log is on a journaling file system. (It was a reason to leave history
-to ZFS's snapshots; git's history, as measured, costs little more, and
-git's tools can read it.)
-
-Done, a first step: the snapshot is a checkpoint and a log (see
-Persistence), not the whole state written every second.
-
-- **Loaded when touched, not at mount** (a file system's inodes: a
-  mount reads the superblock, ZFS's the uberblock, and an inode is read
-  from disk when it's first used, and cached). The state is checked out:
-  each directory's units, versions and read sets in its
-  `(maker)/makerfs/`. A mount reads the root's, and the log's tail; a
-  directory's are read the first time something touches it. So a mount
-  takes the same time however big the store is, and memory holds what's
-  been touched, not all of it (a grader's 525k units, now: 870M).
-  It works because freshness is **pulled**: checking a product follows
-  its own read set down, so what a check touches is loaded, transitively,
-  and nothing else; no unit needs to know what read it (a build system
-  that pushed changes up, to what read them, would need every unit, from
-  the start). What that changes:
-  - a read names what it read by its path (relative to the directory),
-    not by a number: units get their numbers as they're loaded;
-  - a source is checked against its fingerprint the first time a check
-    reaches it, not all at mount; edited between runs, it's found then,
-    and bumps the epoch, as one changed during a run does;
-  - the core takes units a directory at a time: a `load`, with
-    `restore`'s precondition (a version no newer than the clock), proved
-    as it is;
-  - no garbage scan at mount: what's unreachable is the cleaner's, in its
-    own time.
-- **After a crash, the log says what to repair** (LFS's roll-forward).
-  What counts is the last commit and the log; the checkout is ahead of
-  the commit, and a crash may leave a directory's files half written.
-  Comparing the whole checkout with the commit (`git status`) would walk
-  the whole store, what loading when touched saves; but the log names
-  the directories changed since the commit, and only those are
-  reconciled: a crash costs a mount what the last batches touched.
-
-Done, a second: pruning (see Persistence), the cleaner's input: what's
-unreachable is known.
-
-A prototype (`--git`, `src/gitstore.rs`), first as a mirror (then the
-state, below: its writer is the committer, a thread of its own, LFS's log
-writer, whose commit is the checkpoint), measured so: makerfs serves
-from the store as ever, and keeps beside it a git repository with the
-same products and units, committed after each save, a batch at a time,
-as above (objects only if new; `(maker)/makerfs/` and `user/`; big files
-outside, sparse, as LFS's pointers; a pack a batch, then syncfs, then
-the ref; no parent). Fed by the saver, on a thread of its own: a save
-never waits on it. git takes what it writes (`git fsck`). On a grader's
-store (526,852 units; 1.3 million files, 6.6G on disk, with ZFS's lz4),
-the first batch, all of it: 198,581 products, 753,081 new objects (blobs
-and trees: fewer than the files, as the same file is one object), 10.8G
-of them, packed in 1.5G; 935,055 trees written; 2 big files; 585s, on one
-thread, 3.2G of memory at most. A batch after, of a few units: a few
-trees, a few objects, hundredths of a second (on the tests' store).
-
-A start, then, is from the last commit: the index (each of the mount's
-directories, its units and products, and the directories below it, its
-`(maker)/makerfs/dirs`) is read from the ref's trees, not the products'
-(a product's tree isn't read); the first batch, every unit, is held up
-against it, and a unit whose line is git's is as it was (a product made
-again is in a directory named afresh, which its line names; and as reads
-name what they read by path, renumbering, as pruning does, changes no
-line), so only what isn't is read; what git has that's gone is removed.
-On the grader's: the index, 128,435 directories and 526,852 units, in
-1.7s; the first batch, all of them as git had them, nothing read, in
-1.8s (a start that ingests all of it: 552s).
-
-Then git as the store, in three steps, each one leaving makerfs as it
-works: the products from git (done, below), the state from git (no
-`state` and log, the units read from their lines), and loaded when
-touched. The first: with `--cache SIZE`, the store's products are a cache
-of git's, LFS's segment cache in a way, at most SIZE. Each product's
-directory is counted, its size and when it was last read (one made or
-checked out, as it is; those at the start, measured meanwhile, before any
-go); once a second, past the cap, those read longest ago go (set aside),
-but only one git has (its batch committed: the committer says which, after
-its ref is written) and none read in the last half minute (in use). One
-that's needed again is checked out from git first, before it's served,
-and before what's made again is held up against it, so a product made
-the same, once it's gone, is still unchanged: its blobs, its big files
-as sparse copies of their LFS objects, its `(maker)/user` back as
-`(maker)`, its `dot-git` as `.git`, its odd modes and FIFOs, into the
-scratch space, then moved where it was, at once. A list isn't in git:
-it's never one that goes. What goes is deleted at once, by the thread
-that empties the trash (one at a time), not at the next start. On the
-grader's store, with `--cache 2G`: the products there, 365,062
-directories, measured in 17s; at 40s (the first moment one may go: those
-there at the start count as read at it), 147,268 set aside at once, to
-2.1G (the rest is lists, failures and the like: git hasn't those), and
-deleted in 32s; the store, 6.6G on disk, then 2.4G, and git's 1.5G
-(peak memory: 2.6G). A file linked into several products counts a share in each (its size
-over its links), so they add up to it once: a directory at a time,
-counting it in each, was 7.7G where du counted 6.6G.
-
-The second: git is the state. There's no `state` and no
-log: a save is a batch for the committer, and its commit is the checkpoint
-(a crash loses what isn't committed yet). The lines have all a unit is:
-its kind, version, status, product directory, a source's fingerprint, and
-what it read, by name (escaped: a name may have a tab, a read's name a
-`,` or an `@`); the root's `(maker)/makerfs/state` has the clock, the seq
-and the tree. A start reads the index from the last commit and makes the
-units of it, their keys from where they are, their reads numbered as
-they're read, and restores the core as from a snapshot. A product
-replaced is the committer's to delete, once a commit no longer names it. A
-store moves over at its first start: from its state file, which is gone,
-with its log, once there's a commit. (While `--git` chose git, a store
-whose state was git's wasn't opened without it.) One whose state can't
-be read from git isn't started over: it's said. On the grader's store, from git: its
-528,468 units, all of them as git had them at the first batch (the state
-whole, there and back); serving at 14s (from the state file: 6s), the
-index read once, for makerfs's state, and the committer's start from it;
-loaded when touched, a start would read the root. mdeps and mtree read
-git's state as they read the state file: each directory's units, with
-`git ls-tree` and `git cat-file --batch`, as the state file's lines.
-
-The third, loaded when touched, in four: (a) a unit's log named by its
-key (`e<hash>.err`, a 64-bit FNV of it), not its number, which, loaded
-when touched, is only as units happen to be touched, a run at a time (a
-store's `u<N>.err`, renamed so at its next start, while its state file's
-numbers still say whose they are; pruning renames none now; since, at
-its path under `production_logs/`); (b) the
-core's `load`: a unit as a store had it, its version and what it read
-given by the clock already (restore's precondition, for one), proved as
-the rest are; (c) fs.rs loading a directory's units when something first
-asks for one of them, and, transitively, what they read (a check needs
-their versions), from the committer's index; (d) the committer loading a
-directory when it's touched, too, and removing garbage and counting the
-cache from git, meanwhile: then a start reads the root. Done: (a), (b),
-(c). In (c), a unit's directory is loaded when its key's first asked for
-(fs.rs's load_dirs): what its units read, transitively, with them, what's
-read loaded first, each through the core's load; a source's fingerprint
-held up against what's there as it's loaded, as a mount held them all;
-the committer, sent each loaded unit once, leaves one whose line is git's as
-it is; garbage, and the cache, counted from the lines not loaded too.
-`--prune` loads them all, as ever. The core's units are those loaded, so
-far: none goes (unloading would be a step of its own: a unit could go once
-nothing loaded reads it, and the core's numbers would have to stay put).
-On the grader's store: serving at 5.4s (loading them all, from git: 14s),
-1.7G of memory idle (2.5G); a first look loaded 1,025 units of 8
-directories, in 0.01s, all of them, at the next batch, as git had them.
-What's left of the 1.7G is the index, twice (the committer's, and the lines
-not loaded): (d)'s. A store's first start renaming its logs by key
-(365,062 of them): 21s, once.
-
-### Products at their paths: the plan
-
-A product's directory, `u<unit>.<seq>`, a new one for each version, the
-old one kept till no saved state names it, was the store's way to be
-safe from crashes with only a state file to name what's what (shadow
-paging: a new version somewhere new, the pointer to it moved, the old
-freed after). With git the state, the versions are git's: what's on disk
-needn't be a version, only the products as they are now, where they are
-in the mount, as a working tree is of a commit, but for what's made
-since. So:
-
-- **Where:** `STORE/products/PATH` (not the store's top, where a path
-  like `git` or `tmp` would be the store's own); a directory's list, what
-  its maker or its template's instances last listed, in
-  `STORE/lists/DIR` (not in a `(maker)/` beside the products, as a
-  product may have a `(maker)` of its own). A unit's line has no product
-  directory: where it is follows from its path.
-- **Made again:** what's made is held up against what's there, as now
-  (the same: unchanged, and nothing moves); else it's swapped in, at
-  once (`renameat2`, `RENAME_EXCHANGE`: the new where the old was, the old
-  in the scratch space), and the old deleted. A reader is safe: a read is
-  recorded, with its version, as its path is looked up, then opened; one
-  that, between the two, opens the new under the old's version reads
-  what's then stale, and what read it is made again (more work, never
-  fresh wrongly); one that looks it up while it's being made waits, and
-  gets the new; a file open already is the old, under the old's version.
-- **A crash** (LFS's roll-forward, at last): what's swapped in before
-  its batch is committed is newer than git's state. So before a swap, its
-  path is appended to an intent log (`STORE/swaps`, synced), with the
-  seq of the batch it'll be in; a commit says which it's covered. At a
-  start, a path in it a commit didn't cover is checked out again from
-  git (or removed, if git hasn't it): the store's as its state is.
-- **A product in a product** (a maker in a product): swapping the outer
-  one takes the inner ones' files with it; they're gone from the cache,
-  then, and checked out again (or made again, if what they read
-  changed) when they're needed.
-- **The cache:** what goes is the product at its path; what comes back
-  comes back there. No garbage: an old version is deleted at once, and a
-  crash before its commit is repaired from git.
-- **Only with git the state:** the repair needs git. A store moves over
-  at its first start with this: each product's directory moved to its
-  path (a rename each: a grader's, 200k), its line without its directory,
-  then committed.
-
-What it simplifies: no `u…` names, nor a product's directory in its
-line, nor garbage; the cache's deleting and checking out at a path; and
-the store, on disk, is its tree, as git has it (`git status` against it
-says what's not committed).
-
-Done, so: `keep_at_path` (fs.rs) swaps a changed product in at
-`products/` or `inner/` (a maker in a product: no product's files are
-another's), its swap in `STORE/swaps` first; the committer marks the
-swaps its commit covers; a start repairs the rest from git
-(`repair_swaps`). A line has its product's root (`products`, `inner`,
-`lists`), not a directory; the cache, and what git has, are by a
-product's place, its path in the store. A store moves over at a start:
-its `u…` products moved to their paths by the committer, their lines with
-them, what git has of them as it was (no product read again). On the
-tests' store: 54 moved, none left; a swap no commit covered, at the next
-start, its product as git has it.
-
-What it shows comes next:
-- a whole store on one thread: hashing products is independent, so done
-  on all of them;
-- a pack a batch is a pack a second while busy: packs merged now and
-  then (the cleaner's other half), or lookups get slower with each;
-- the steady state on a real store, busy (how wide trees rewrite, a
-  second at a time), isn't measured yet;
-- a product with a maker in it (its directory both a product and a
-  directory of the mount's) loses its own `(maker)/makerfs/` to its
-  directory's.
-
-Open: how big the wide directories and a busy hour's products really are
-(to size batches and the cache).
 
 ## The outside world: clocks
 
@@ -970,7 +624,7 @@ with Verus, incrementally:
   of them deadlocked: all of them waiting on makers whose requests none
   were left to answer. Makers' output is read the same way, with no
   thread each.
-- **`src/persist.rs`** reads and writes the snapshot, and fingerprints
+- **`src/persist.rs`** reads and writes the state, and fingerprints
   sources. Restoring needs only `Core::restore`: the core's state is
   plain data.
 

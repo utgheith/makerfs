@@ -1,9 +1,9 @@
 #!/bin/bash
 # End-to-end: mounts a copy of example/ and checks what's produced, when,
-# within a run and across runs (makerfs keeps its store in git).
+# within a run and across runs.
 # Usage: tests/run.sh (after cargo build)
 set -u
-for t in git python3; do
+for t in python3; do
   command -v $t > /dev/null || { echo "tests/run.sh needs $t (the example's makers use it)"; exit 1; }
 done
 here=$(cd "$(dirname "$0")/.." && pwd)
@@ -1193,7 +1193,7 @@ check "    a value of another type, said" "mtree: error: \$mtree.depth: 'x' isn'
   "$(cd "$old" && env mtree.depth=x "$here/tools/mtree" 2>&1 | tail -1)"
 rm -rf "$old"
 
-# (its state in git now)
+# (unmounted from outside, not by makerfs)
 mounted
 cd "$here"
 fusermount3 -u "$mnt"

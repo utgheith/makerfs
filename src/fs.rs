@@ -108,7 +108,7 @@ impl Saver {
         Ok(())
     }
 }
-// a unit being loaded (see load_dirs): as git has it, what it read, by
+// a unit being loaded (see load_dirs): as the store has it, what it read, by
 // key, with the versions it read, and whether it's to be loaded not made
 type Loading = (persist::Record, Vec<(Key, Version)>, bool);
 
@@ -258,7 +258,7 @@ struct Handle {
 struct State {
     core: Core,
     ids: HashMap<Key, UnitId>,
-    // the store's units not loaded yet (git the state, loaded when touched:
+    // the store's units not loaded yet (loaded when touched:
     // see load_dirs), by directory
     lazy: Option<crate::filestore::Lazy>,
     // (--retry-failed) a failure, as it's loaded, is loaded not made: made
@@ -1405,11 +1405,9 @@ impl MakerFs {
         }))
     }
 
-    // `snap` pruned (see prune.rs): the next commit (all of them, at a
+    // `snap` pruned (see prune.rs): the next save (all of them, at a
     // start) is the pruned state. A dropped unit's production log (see
-    // log_of) is gone, and its product at its path set aside (one in a
-    // u<unit>.<seq> directory, as a store before git had it, is the
-    // garbage's, at the end of load).
+    // log_of) is gone, and its product at its path set aside.
     fn prune(tree: &Path, store: &Path, snap: &mut persist::Snapshot) {
         let before = snap.records.len();
         let (pruned, new, kept) = crate::prune::prune(tree, store, snap);
@@ -1445,9 +1443,9 @@ impl MakerFs {
         *snap = pruned;
     }
 
-    // The file system a store whose state is git's has, to be loaded when
-    // touched (see load_dirs): nothing loaded yet, the clock where git's
-    // last commit left it. Err if it's of another tree.
+    // The file system a store's state has, to be loaded when touched (see
+    // load_dirs): nothing loaded yet, the clock where the last save left
+    // it. Err if it's of another tree.
     pub fn load_lazy(
         tree: PathBuf,
         store: PathBuf,
@@ -1806,13 +1804,13 @@ impl Inner {
         }
     }
 
-    // Directory `dir`'s units, loaded (git the state, loaded when touched):
+    // Directory `dir`'s units, loaded (loaded when touched):
     // they, and, transitively, what they read that isn't loaded (a check
     // needs their versions), each through the core's load, what's read
     // before what reads it. As a mount does to every unit, loaded all at
     // once: a source's fingerprint held up against what's there, and a
     // failure that was only the makers' process ending not made. One that
-    // can't be (it reads what git hasn't, or what reads it, as only a
+    // can't be (it reads what the store hasn't, or what reads it, as only a
     // garbled store has; or its version's past the clock) is loaded not
     // made, reading nothing: made again, never fresh wrongly.
     fn load_dirs(&self, st: &mut State, dir: &str) {
@@ -1835,7 +1833,7 @@ impl Inner {
                 let (r, reads) = match crate::filestore::parse_line(&d, &name, &line) {
                     Ok(got) => got,
                     Err(e) => {
-                        say!("makerfs: git: {e}: not loaded");
+                        say!("makerfs: the store: {e}: not loaded");
                         continue;
                     }
                 };
@@ -3434,11 +3432,11 @@ impl Inner {
         self.keep_at_path(u, new, entry, present)
     }
 
-    // keep's: the product at its path (see DESIGN.md's
-    // "Products at their paths"). The swap's in the intent log first, then
-    // done at once (the new where the old was, RENAME_EXCHANGE), the old
-    // deleted; a crash before its batch is committed is repaired from git
-    // at the next start (repair_swaps).
+    // keep's: the product at its path (see DESIGN.md's Persistence,
+    // "Products"). The swap's in the intent log first, then done at once
+    // (the new where the old was, RENAME_EXCHANGE), the old held till a
+    // save covers it; a crash before then is undone at the next start
+    // (repair_swaps).
     fn keep_at_path(
         &self,
         u: UnitId,
