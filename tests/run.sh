@@ -524,7 +524,7 @@ check "  each made by its method, as its type says" "a 4 true a.txt in" "$(cat r
 check "  a nested Directory: its entries, each as its type says" "box inner n_ to_n|7 n_ nested in a nest in a nest" \
   "$(ls rec/nest | words)|$(cat rec/nest/n_) $(readlink rec/nest/to_n) $(cat rec/nest/box/in rec/nest/inner/members | words)"
 check "  one that returns what it isn't fails" "Input/output error" "$(gone rec/wrong)"
-check "    its log says why" "1" "$(grep -c 'Rec.wrong returned bool, not int' "$st/production_logs/rec/wrong.log")"
+check "    its log says why" "1" "$(grep -c 'what Rec.wrong returned is True, not int' "$st/production_logs/rec/wrong.log")"
 rm -r "$work/tree/rec"
 mkdir -p "$work/tree/vague/(maker)"
 cat > "$work/tree/vague/(maker)/maker.py" <<'EOS'

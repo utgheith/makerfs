@@ -298,7 +298,12 @@ class Greetings(makerfs.Maker):
   with where the bytes are, in the tree or the store, which the maker
   then reads directly. Never with `open()` on the mount: a read that
   waits for a production its own process makes would wait forever, and
-  hold every other request with it. The process's directory is an empty
+  hold every other request with it. (`read_json(rel)` is `Json`, a
+  union the maker narrows; `read_json(rel, dict[str, int])`, or a
+  `TypedDict`, is that type, checked as it's read, so a file of the wrong
+  shape fails there, saying where. The library has no `Any`: what comes
+  from outside, JSON and makerfs's messages, is checked as it runs.)
+  The process's directory is an empty
   one outside the mount, so a relative `open()` finds nothing rather
   than something unrecorded. `outside=True` reads from outside any view,
   unrecorded.

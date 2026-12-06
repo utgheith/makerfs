@@ -68,13 +68,15 @@ import shlex
 import sys
 import time
 import traceback
+import types
 import typing
-from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator, Sequence
+import weakref
+from collections.abc import AsyncIterator, Awaitable, Callable, Hashable, Iterator, Sequence
 from contextlib import asynccontextmanager, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
-from typing import IO, Any, Literal, NoReturn, overload
+from typing import IO, Literal, NoReturn, TypeAliasType, TypeIs, Union, get_args, get_origin, is_typeddict, overload
 
 __all__ = ["Maker", "Directory", "entry", "Entry", "File", "Link", "Request", "MountPath", "Ran", "Names", "Failed", "fail", "note",
            "blocking", "limit", "once"]
@@ -95,7 +97,9 @@ type Names = list[str]
 # directory, anywhere)
 type PathLike = str | os.PathLike[str]
 # where a program's output goes (a pipe, nowhere, a file...)
-type Dest = int | IO[Any] | None
+type Dest = int | IO[bytes] | IO[str] | None
+# what JSON holds
+type Json = None | bool | int | float | str | list[Json] | dict[str, Json]
 
 
 class Failed(Exception):
@@ -234,11 +238,11 @@ class Request:
         m, s = str(self.mount), os.fspath(p)
         return s == m or s.startswith(m + "/")
 
-    async def _ask(self, op: str, rel: PathLike, outside: bool) -> dict[str, Any]:
+    async def _ask(self, op: str, rel: PathLike, outside: bool) -> dict[str, Json]:
         p = self._rel(rel)
         got = await _call({"op": op, "tx": None if outside else self.tx, "path": p})
         if "errno" in got:
-            e = got["errno"]
+            e = _field(got, "errno", int)
             raise OSError(e, os.strerror(e), p)
         return got
 
@@ -247,7 +251,7 @@ class Request:
         by the request (unless `outside`: not recorded). A computed
         directory's real one holds only its own files: list it with
         listdir."""
-        return Path((await self._ask("path", rel, outside))["real"])
+        return Path(_field(await self._ask("path", rel, outside), "real", str))
 
     async def exists(self, rel: PathLike, outside: bool = False) -> bool:
         try:
@@ -268,8 +272,18 @@ class Request:
     async def read_text(self, rel: PathLike, outside: bool = False) -> str:
         return (await self.path(rel, outside)).read_text()
 
-    async def read_json(self, rel: PathLike, outside: bool = False) -> Any:
-        return json.loads(await self.read_text(rel, outside))
+    @overload
+    async def read_json(self, rel: PathLike, *, outside: bool = False) -> Json: ...
+    @overload
+    async def read_json[T](self, rel: PathLike, shape: type[T], *, outside: bool = False) -> T: ...
+    async def read_json(self, rel: PathLike, shape: object = Json, *, outside: bool = False) -> object:
+        """`rel`'s JSON: any (Json), or, given its `shape`, checked to be
+        that (a type: dict[str, int], a TypedDict, list[Course]...), so
+        what's wrong with it fails here, saying where:
+        await req.read_json("aliases.json", dict[str, int])"""
+        value: object = json.loads(await self.read_text(rel, outside))
+        _check(value, shape, str(rel))
+        return value
 
     async def clock(self, name: str) -> datetime:
         """Clock `name` (.clock/NAME), read: what the request makes is made
@@ -288,7 +302,7 @@ class Request:
     async def listdir(self, rel: PathLike = ".", outside: bool = False) -> list[str]:
         """the names in directory `rel`, as the mount lists them (a computed
         one's: its files, its instances, its maker's names), sorted"""
-        return sorted((await self._ask("list", rel, outside))["names"])
+        return sorted(_field(await self._ask("list", rel, outside), "names", list[str]))
 
     # --- running programs ---
 
@@ -333,7 +347,7 @@ class Request:
             # holds this process up until it's started)
             got = await self._ask("path", cwd, outside)
             if got.get("product"):
-                where = got["real"]
+                where = _field(got, "real", str)
             else:
                 p = self._rel(cwd)
                 where = str(self.mount / p) if outside else str(self.mount / ".tx" / str(self.tx) / p)
@@ -415,9 +429,87 @@ def limit(name: str, n: int) -> asyncio.Semaphore:
     return _limits[name]
 
 
+# --- types, checked as the program runs -----------------------------------
+
+def _check(value: object, shape: object, where: str) -> None:
+    """Fails unless `value` is `shape`: a class (exactly, for bool, int,
+    float and str, though an int is a float), None, a union, a Literal, a
+    list[X], a dict[str, X], a TypedDict, or an alias of one (Json)."""
+    if isinstance(shape, TypeAliasType):
+        try:
+            return _check(value, shape.__value__, where)
+        except Failed:
+            fail(f"{where} is {value!r}, not {shape.__name__}")
+    origin, args = get_origin(shape), get_args(shape)
+    if shape is None or shape is types.NoneType:
+        ok = value is None
+    elif origin in (Union, types.UnionType):
+        for a in args:
+            try:
+                _check(value, a, where)
+                return
+            except Failed:
+                pass
+        ok = False
+    elif origin is Literal:
+        ok = any(type(value) is type(a) and value == a for a in args)
+    elif origin is list:
+        if not isinstance(value, list):
+            ok = False
+        else:
+            for i, v in enumerate(value):
+                _check(v, args[0], f"{where}[{i}]")
+            return
+    elif origin is dict:
+        if not isinstance(value, dict):
+            ok = False
+        else:
+            for k, v in value.items():
+                _check(k, args[0], f"{where}, a key")
+                _check(v, args[1], f"{where}[{k!r}]")
+            return
+    elif is_typeddict(shape) and isinstance(shape, type):
+        if not isinstance(value, dict):
+            ok = False
+        else:
+            hints = typing.get_type_hints(shape)
+            required: object = getattr(shape, "__required_keys__", frozenset())
+            assert isinstance(required, frozenset)
+            for k in sorted(required - value.keys()):
+                fail(f"{where} has no {k!r}")
+            for k, v in value.items():
+                if k in hints:
+                    _check(v, hints[k], f"{where}[{k!r}]")
+            return
+    elif shape is float:
+        ok = type(value) in (int, float)
+    elif shape in (bool, int, str):
+        ok = type(value) is shape
+    elif isinstance(shape, type):
+        ok = isinstance(value, shape)
+    else:
+        fail(f"can't check {where} against {shape}")
+    if not ok:
+        fail(f"{where} is {value!r}, not {shape.__name__ if isinstance(shape, type) else str(shape).replace('typing.', '')}")
+
+
+def _is[T](value: object, shape: type[T], where: str) -> TypeIs[T]:
+    """whether `value` is `shape`: it is, or this fails (see _check)"""
+    _check(value, shape, where)
+    return True
+
+
+def _field[T](msg: dict[str, Json], key: str, shape: type[T]) -> T:
+    """`msg[key]`, checked to be `shape`"""
+    value: object = msg.get(key)
+    if _is(value, shape, f"the message's {key!r}"):
+        return value
+    fail(f"the message's {key!r} isn't {shape}")
+
+
 # --- makers ---------------------------------------------------------------
 
-def once[R](method: Callable[..., Coroutine[Any, Any, R]]) -> Callable[..., Awaitable[R]]:
+def once[R](method: Callable[..., Awaitable[R]]) -> Callable[..., Awaitable[R]]:
     """An async method of a maker, run once per instance: later calls, with
     the same arguments, get the first call's result (or its exception), and
     calls while it's running wait for it.
@@ -426,13 +518,16 @@ def once[R](method: Callable[..., Coroutine[Any, Any, R]]) -> Callable[..., Awai
     first call read is recorded for that transaction already, so the rest
     can read nothing new. (Across requests, nothing is shared: each is a
     transaction of its own, and records its own reads.)"""
+    # (by instance, its calls: by their arguments, the first's)
+    calls: weakref.WeakKeyDictionary[Maker, dict[tuple[Hashable, ...], asyncio.Future[R]]] = \
+        weakref.WeakKeyDictionary()
+
     @functools.wraps(method)
-    async def first(self: "Maker", *args: Any) -> R:
-        done: dict[tuple[str, tuple[Any, ...]], asyncio.Future[R]] = self.__dict__.setdefault("_once", {})
-        key = (method.__name__, args)
-        if key not in done:
-            done[key] = asyncio.ensure_future(method(self, *args))
-        return await done[key]
+    async def first(self: "Maker", *args: Hashable) -> R:
+        done = calls.setdefault(self, {})
+        if args not in done:
+            done[args] = asyncio.ensure_future(method(self, *args))
+        return await done[args]
     return first
 
 
@@ -495,7 +590,7 @@ _ENTRY = "_makerfs_entry"
 
 # what an entry's declared type (Directory's aside) makes it: a file (""),
 # a link ("@"), or a directory ("/")
-_KINDS: dict[Any, str] = {File: "", str: "", bytes: "", int: "", float: "", bool: "", Link: "@", Path: "/"}
+_KINDS: dict[type, str] = {File: "", str: "", bytes: "", int: "", float: "", bool: "", Link: "@", Path: "/"}
 
 # a method an entry can be: one that returns an Entry, or an async one
 type _EntryMethod = Callable[..., Entry] | Callable[..., Awaitable[Entry]]
@@ -505,11 +600,11 @@ type _EntryMethod = Callable[..., Entry] | Callable[..., Awaitable[Entry]]
 def entry[F: _EntryMethod](method: F, /) -> F: ...
 @overload
 def entry[F: _EntryMethod](name: str | None = None, /) -> Callable[[F], F]: ...
-def entry(arg: Any = None, /) -> Any:
+def entry(arg: _EntryMethod | str | None = None, /) -> object:
     """Marks a Directory's method as one of its entries: @entry, named as
     the method is; @entry("members.txt"), for a name Python's aren't. What
     it is comes from the type the method's declared to return."""
-    def mark(method: Any, name: str | None) -> Any:
+    def mark[F: _EntryMethod](method: F, name: str | None) -> F:
         setattr(method, _ENTRY, name or method.__name__)
         return method
     if callable(arg):
@@ -554,40 +649,40 @@ class Directory(Maker):
     _at: Path | None = None
 
     @classmethod
-    def entries(cls) -> dict[str, tuple[str, Any, str]]:
+    def entries(cls) -> dict[str, "_Entry"]:
         """its entries: by name, its method's name, its declared type, and
         what it is ("", a file; "@", a link; "/", a directory). (Found when
         first asked, not when the class is defined: an entry's type may be
         a Directory defined below it. The maker's loader asks.)"""
-        if "_entries" in cls.__dict__:
-            return cls.__dict__["_entries"]  # type: ignore[no-any-return]
-        found: dict[str, tuple[str, Any, str]] = {}
+        if cls in _entries:
+            return _entries[cls]
+        found: dict[str, _Entry] = {}
         for attr in dir(cls):
-            method = getattr(cls, attr, None)
-            name = getattr(method, _ENTRY, None)
-            if name is None:
+            method: object = getattr(cls, attr, None)
+            name: object = getattr(method, _ENTRY, None)
+            if not isinstance(name, str) or not callable(method):
                 continue
             where = f"{cls.__name__}.{attr}"
             if not name or "/" in name or name in (".", ".."):
                 fail(f"{where}: {name!r} isn't a name")
             if name in found:
-                fail(f"{cls.__name__} has two entries named {name!r}: {found[name][0]} and {attr}")
+                fail(f"{cls.__name__} has two entries named {name!r}: {found[name].attr} and {attr}")
             try:
                 hints = typing.get_type_hints(method)
             except NameError as e:
                 fail(f"{where}'s type isn't defined: {e}")
             if "return" not in hints:
                 fail(f"{where} doesn't say what {name} is: declare the type it returns")
-            t = hints["return"]
+            t: object = hints["return"]
             if isinstance(t, type) and issubclass(t, Directory):
                 kind = "/"
-            elif t in _KINDS:
+            elif isinstance(t, type) and t in _KINDS:
                 kind = _KINDS[t]
             else:
                 fail(f"{where} returns {getattr(t, '__name__', t)}, which an entry can't be "
                      f"(one of {', '.join(k.__name__ for k in _KINDS)}, or a Directory)")
-            found[name] = (attr, t, kind)
-        setattr(cls, "_entries", found)
+            found[name] = _Entry(attr, t, kind)
+        _entries[cls] = found
         return found
 
     def __init__(self, req: Request, **dirs: MountPath | None) -> None:
@@ -600,7 +695,7 @@ class Directory(Maker):
     @classmethod
     def nested(cls) -> set[type["Directory"]]:
         """the Directories its entries are"""
-        return {t for _, t, _ in cls.entries().values() if isinstance(t, type) and issubclass(t, Directory)}
+        return {e.type for e in cls.entries().values() if issubclass(e.type, Directory)}
 
     def at(self, name: str) -> Path:
         """where its entry `name` goes: req.out(name), or, if it's nested,
@@ -608,7 +703,7 @@ class Directory(Maker):
         return self._at / name if self._at is not None else self.req.out(name)
 
     async def list(self) -> Names:
-        return [name + kind for name, (_, _, kind) in self.entries().items()]
+        return [name + e.kind for name, e in self.entries().items()]
 
     async def produce(self, name: str) -> None:
         if name not in self.entries():
@@ -616,15 +711,16 @@ class Directory(Maker):
         await self._write(name)
 
     async def _write(self, name: str) -> None:
-        attr, t, _ = self.entries()[name]
-        value = getattr(self, attr)()
+        e = self.entries()[name]
+        method: object = getattr(self, e.attr)
+        assert callable(method)
+        value: object = method()
         if inspect.isawaitable(value):
             value = await value
         out = self.at(name)
-        where = f"{type(self).__name__}.{attr}"
+        where = f"{type(self).__name__}.{e.attr}"
         # (exactly its type: a bool is an int, to Python, but not here)
-        if not (isinstance(value, t) if t is Path or issubclass(t, Directory) else type(value) is t):
-            fail(f"{where} returned {type(value).__name__}, not {t.__name__}")
+        _check(value, e.type, f"what {where} returned")
         match value:
             case File():
                 out.write_bytes(value.data)
@@ -647,6 +743,19 @@ class Directory(Maker):
                 pass
             case _:
                 fail(f"{where} returned {value}, not the directory it wrote, {out}")
+
+
+@dataclass(frozen=True)
+class _Entry:
+    """a Directory's entry: its method's name, its declared type, and what
+    it is ("", a file; "@", a link; "/", a directory)"""
+    attr: str
+    type: type
+    kind: str
+
+
+# by Directory, its entries (see Directory.entries)
+_entries: dict[type[Directory], dict[str, _Entry]] = {}
 
 
 # by maker directory: its code's version (see _version), and its class
@@ -713,13 +822,22 @@ def _unwell(e: BaseException | None) -> bool:
     return False
 
 
-async def _answer(msg: dict[str, Any]) -> None:
-    r = Request(id=msg["id"], verb=msg["verb"], name=msg.get("name"), tx=msg["tx"], dir=msg["dir"],
-                output=Path(msg["out"]), mount=Path(msg["mount"]), vars=msg.get("vars") or {},
-                dirs={k: MountPath("/", d) for k, d in (msg.get("dirs") or {}).items()})
-    reply: dict[str, Any] = {"id": r.id}
+async def _answer(msg: dict[str, Json]) -> None:
+    reply: dict[str, Json] = {"id": _field(msg, "id", int)}
     try:
-        cls = _maker(Path(msg["maker"]))
+        r = Request(id=_field(msg, "id", int), verb=_field(msg, "verb", str),
+                    name=_field(msg, "name", str) if msg.get("name") is not None else None,
+                    tx=_field(msg, "tx", int), dir=_field(msg, "dir", str),
+                    output=Path(_field(msg, "out", str)), mount=Path(_field(msg, "mount", str)),
+                    vars=_field(msg, "vars", dict[str, str]) if msg.get("vars") else {},
+                    dirs={k: MountPath("/", d) for k, d in
+                          (_field(msg, "dirs", dict[str, str]) if msg.get("dirs") else {}).items()})
+    except Failed as e:
+        reply["error"] = f"makerfs sent what isn't a request: {e}"
+        _send(reply)
+        return
+    try:
+        cls = _maker(Path(_field(msg, "maker", str)))
         if r.verb == "version":
             v = cls.version()
             if v is not None and (isinstance(v, bool) or not isinstance(v, int)):
@@ -761,20 +879,20 @@ async def _answer(msg: dict[str, Any]) -> None:
 # the protocol's end of stdout (see serve)
 _out: IO[bytes] = io.BytesIO()
 # calls made, by number, waiting for their replies
-_calls: dict[int, asyncio.Future[dict[str, Any]]] = {}
+_calls: dict[int, asyncio.Future[dict[str, Json]]] = {}
 _next_call = 0
 
 
-def _send(msg: dict[str, Any]) -> None:
+def _send(msg: dict[str, Json]) -> None:
     _out.write(json.dumps(msg).encode() + b"\n")
     _out.flush()
 
 
-async def _call(msg: dict[str, Any]) -> dict[str, Any]:
+async def _call(msg: dict[str, Json]) -> dict[str, Json]:
     global _next_call
     _next_call += 1
     c = _next_call
-    f: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
+    f: asyncio.Future[dict[str, Json]] = asyncio.get_running_loop().create_future()
     _calls[c] = f
     _send({"call": c, **msg})
     return await f
@@ -786,9 +904,11 @@ async def _serve() -> None:
     await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader), sys.stdin)
     tasks: set[asyncio.Task[None]] = set()
     while line := await reader.readline():
-        msg = json.loads(line)
+        msg: object = json.loads(line)
+        if not _is(msg, dict[str, Json], "a message from makerfs"):
+            continue
         if "reply" in msg:
-            if f := _calls.pop(msg["reply"], None):
+            if f := _calls.pop(_field(msg, "reply", int), None):
                 f.set_result(msg)
             continue
         t = asyncio.create_task(_answer(msg))
