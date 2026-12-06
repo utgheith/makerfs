@@ -447,6 +447,100 @@ check "  a new version: every instance's are" "$before" \
 cat teams/red/runs/000/outcome > /dev/null
 check "  the same, so what reads them isn't" "$red0" "$(runs 'run red/000 produce outcome')"
 
+echo "# directories: a maker derived from its entries"
+mkdir -p "$work/tree/rec/(maker)"
+cat > "$work/tree/rec/(maker)/maker.py" <<'EOS'
+from pathlib import Path
+
+import makerfs
+from makerfs import File, Link, entry
+
+
+class Rec(makerfs.Directory):
+    @entry("a.txt")
+    def a(self) -> File:
+        return File("a\n")
+
+    @entry
+    def cores(self) -> int:
+        return 4
+
+    @entry
+    def ok(self) -> bool:
+        return True
+
+    @entry
+    def to_a(self) -> Link:
+        return Link("a.txt")
+
+    @entry
+    def box(self) -> Path:
+        d = self.at("box")
+        d.mkdir()
+        (d / "in").write_text("in\n")
+        return d
+
+    @entry
+    def nest(self) -> "Nest":
+        return Nest(self.req, 7)
+
+    @entry
+    def wrong(self) -> int:
+        return True  # type: ignore[return-value]
+
+
+class Nest(makerfs.Directory):
+    def __init__(self, req: makerfs.Request, n: int) -> None:
+        super().__init__(req)
+        self.n = n
+
+    @entry
+    def n_(self) -> int:
+        return self.n
+
+    @entry
+    def to_n(self) -> Link:
+        return Link("n_")
+
+    @entry
+    def box(self) -> Path:
+        d = self.at("box")
+        d.mkdir()
+        (d / "in").write_text("nested\n")
+        return d
+
+    @entry
+    def inner(self) -> "Inner":
+        return Inner(self.req)
+
+
+class Inner(makerfs.Directory):
+    @entry
+    async def members(self) -> bytes:
+        return b"in a nest in a nest\n"
+EOS
+check "a Directory lists its entries: files, a link, directories" "a.txt box cores nest ok to_a wrong" "$(ls rec | grep -v '^(' | words)"
+check "  each made by its method, as its type says" "a 4 true a.txt in" "$(cat rec/a.txt rec/cores rec/ok | words) $(readlink rec/to_a) $(cat rec/box/in)"
+check "  a nested Directory: its entries, each as its type says" "box inner n_ to_n|7 n_ nested in a nest in a nest" \
+  "$(ls rec/nest | words)|$(cat rec/nest/n_) $(readlink rec/nest/to_n) $(cat rec/nest/box/in rec/nest/inner/members | words)"
+check "  one that returns what it isn't fails" "Input/output error" "$(gone rec/wrong)"
+check "    its log says why" "1" "$(grep -c 'Rec.wrong returned bool, not int' "$st/production_logs/rec/wrong.log")"
+rm -r "$work/tree/rec"
+mkdir -p "$work/tree/vague/(maker)"
+cat > "$work/tree/vague/(maker)/maker.py" <<'EOS'
+import makerfs
+from makerfs import entry
+
+
+class Rec(makerfs.Directory):
+    @entry
+    def vague(self):  # type: ignore[no-untyped-def]
+        return "?"
+EOS
+check "  an entry that doesn't say what it is: nothing's made" "Input/output error" "$(gone vague/vague)"
+check "    its log says why" "1" "$(grep -c "Rec.vague doesn't say what vague is" "$st/production_logs/vague/(version).log")"
+rm -r "$work/tree/vague"
+
 echo "# several makers in a directory"
 # (a maker at $1/$2, labeled $3 in $MAKERFS_LOG, listing the rest: each
 # name made as its label)

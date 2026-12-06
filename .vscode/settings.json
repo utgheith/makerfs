@@ -11,5 +11,8 @@
     },
     "search.exclude": {
         "**/workspace": true
-    }
+    },
+    "python.analysis.extraPaths": [
+        "py"
+    ]
 }

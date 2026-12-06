@@ -386,6 +386,28 @@ class Greetings(makerfs.Maker):
   only as right as its version: an edit that changes what's made, with
   the same number, leaves what was made as it was (mdeps shows the
   version each read).
+- **A Directory** (`makerfs.Directory`) is a maker derived from its
+  entries, as a serializer is derived from a type (circe's `derives`,
+  serde's `#[derive]`): each method marked `@entry` is a name it makes,
+  and the type it's declared to return is what that name is: a `File`
+  (its contents), a `Link` or a `Directory`, or what's taken as one:
+  `str` or `bytes`, a `File` of it; `int`, `float` or `bool`, a `File` of
+  it as text (`def cores(self) -> int`, a file `cores` holding `4`);
+  `Path`, a directory the method wrote itself, at `self.at(NAME)`. That's
+  `makerfs.Entry`, and `@entry` takes only a method that returns one, so
+  the type checker catches `-> list[int]`. A `Directory` entry is a
+  directory of its entries, written whole as part of this one (a nested
+  record: `def stats(self) -> Stats`, made with `Stats(self.req, ...)`,
+  in the same `maker.py`, where the maker is the Directory no other
+  returns). So `list()` is
+  its entries (`NAME@`, `NAME/`), `produce(NAME)` calls one and writes
+  what it returns, and what's listed and what's made can't disagree. An
+  entry with no declared type, or one not these, fails the maker when
+  it's loaded (in its version's log); a value not its type fails that
+  production. The template variables it declares (`team: MountPath`)
+  are set on it, as a dataclass's fields; one not given (`names()`,
+  asked a level up) isn't set. The teams example's makers are
+  Directories (see The mental model, for why).
 
 ## The mental model
 
@@ -405,6 +427,44 @@ The tree is an object graph, read lazily:
 | `(maker:ccc)`, `(maker:99)`, `(maker)` | a `match` on the name, `(maker)` its `case _` |
 | a link (`first@`) | a reference to another object |
 | `version()` | Java's `serialVersionUID`: a new one, and what's kept is stale |
+
+Its types are algebraic data types. A directory is a collection of
+entries, and each entry is a value of a sum type: its name says which
+variant (which maker, or template, makes it), and its contents are the
+variant's constructor's arguments, its fields (as a case class's
+constructor parameters are its fields), lazy ones.
+
+```scala
+enum Entry:                   // an entry of runs/
+  case Ccc(...)               // (maker:ccc)
+  case TwoDigits(...)         // (maker:99)
+  case Other(...)             // (maker): the rest
+type Dir = Map[Name, Entry]
+```
+
+Overlapping patterns being an error is what makes it a sum: a name is
+one variant, never two, and never by an order. A pattern is its key's
+type, and makes the collection what it is:
+
+| pattern | key | collection |
+|---|---|---|
+| `<run:999>` | a bounded index | a sparse vector (`mkdir 000`, `007`) |
+| `<run:9+>` | an index | a list, filled densely |
+| `<team:c+>`, `<commit:f+>` | a string of one shape | a map |
+| none | any string | a map |
+
+JSON Schema says the same of an object: `patternProperties`, a schema
+per pattern of its keys, and `additionalProperties`, one for the rest,
+as `(maker:PATTERN)` and `(maker)`. There, a key two patterns match
+must meet both schemas (their intersection); here it's an error, so
+the variants stay apart.
+
+The model shows a limit: a directory has many makers but one template,
+so its instances are one variant. Templates with disjoint patterns,
+several to a directory (`runs/<run:999>/`, a numbered run, beside
+`runs/<tag:c+>/`, a named one), each its own fields and `names()`,
+`mkdir` picking by the name, would be the sum the model says it is. An
+open question.
 
 But the world changes, and a `lazy val` is evaluated once. So:
 

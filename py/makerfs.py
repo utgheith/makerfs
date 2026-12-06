@@ -59,6 +59,7 @@ import asyncio
 import errno as errnos
 import functools
 import importlib.util
+import inspect
 import io
 import json
 import os
@@ -67,6 +68,7 @@ import shlex
 import sys
 import time
 import traceback
+import typing
 from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine, Iterator, Sequence
 from contextlib import asynccontextmanager, contextmanager, nullcontext
 from dataclasses import dataclass, field
@@ -74,7 +76,8 @@ from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import IO, Any, Literal, NoReturn, overload
 
-__all__ = ["Maker", "Request", "MountPath", "Ran", "Names", "Failed", "fail", "note", "blocking", "limit", "once"]
+__all__ = ["Maker", "Directory", "entry", "Entry", "File", "Link", "Request", "MountPath", "Ran", "Names", "Failed", "fail", "note",
+           "blocking", "limit", "once"]
 
 
 class MountPath(PurePosixPath):
@@ -466,6 +469,186 @@ class Maker:
         return []
 
 
+# --- directories: a maker derived from its entries ----------------------
+
+class Link:
+    """an entry that's a symbolic link: where it points"""
+
+    def __init__(self, target: str) -> None:
+        self.target = target
+
+
+class File:
+    """an entry that's a file: its contents (text, as UTF-8)"""
+
+    def __init__(self, data: str | bytes) -> None:
+        self.data = data.encode() if isinstance(data, str) else data
+
+
+# What an entry is: a File, a Link or a Directory, or what's taken as
+# one: str and bytes, a File of it; int, float and bool, a File of it as
+# text, a line; Path, a Directory the method wrote itself, at self.at(NAME).
+type Entry = File | Link | Directory | str | bytes | int | float | bool | Path
+
+# an entry's method's marking: its name
+_ENTRY = "_makerfs_entry"
+
+# what an entry's declared type (Directory's aside) makes it: a file (""),
+# a link ("@"), or a directory ("/")
+_KINDS: dict[Any, str] = {File: "", str: "", bytes: "", int: "", float: "", bool: "", Link: "@", Path: "/"}
+
+# a method an entry can be: one that returns an Entry, or an async one
+type _EntryMethod = Callable[..., Entry] | Callable[..., Awaitable[Entry]]
+
+
+@overload
+def entry[F: _EntryMethod](method: F, /) -> F: ...
+@overload
+def entry[F: _EntryMethod](name: str | None = None, /) -> Callable[[F], F]: ...
+def entry(arg: Any = None, /) -> Any:
+    """Marks a Directory's method as one of its entries: @entry, named as
+    the method is; @entry("members.txt"), for a name Python's aren't. What
+    it is comes from the type the method's declared to return."""
+    def mark(method: Any, name: str | None) -> Any:
+        setattr(method, _ENTRY, name or method.__name__)
+        return method
+    if callable(arg):
+        return mark(arg, None)
+    return lambda method: mark(method, arg)
+
+
+class Directory(Maker):
+    """A maker derived from its entries, as a serializer is derived from a
+    type: each method marked @entry is a name it makes, and the type it's
+    declared to return is what that name is:
+
+        File                a file, the value's contents
+        Link                a link, the value where it points
+        a Directory         a directory, the value's entries in it, each
+                            as its type says (a nested record)
+
+    and what's taken as one of those (see Entry):
+
+        str, bytes          a File of it
+        int, float, bool    a File of it as text, a line ("4", "true")
+        Path                a directory the method wrote at self.at(NAME),
+                            the value that path
+
+    So list() is its entries' names (NAME@ for a link, NAME/ for a
+    directory), producing NAME calls its method and writes what it
+    returns, and what's listed and what's made can't disagree. An entry
+    with no declared type, or one not above, fails the maker when it's
+    loaded; a value that isn't its declared type, when it's made.
+
+    A nested Directory is made with the request of the entry that returns
+    it (Box(self.req), and whatever else its own __init__ takes), and
+    written whole, as part of that entry: what its entries read is read
+    by that production. It's in the same maker.py, which, with it, has
+    more than one Directory: the maker is the one no other returns.
+
+    The template variables it declares (team: MountPath) are set on it, as
+    a dataclass's fields are; one not given (names(), asked a level up,
+    with one fewer) isn't set at all."""
+
+    # where its entries go, if it's nested (see at)
+    _at: Path | None = None
+
+    @classmethod
+    def entries(cls) -> dict[str, tuple[str, Any, str]]:
+        """its entries: by name, its method's name, its declared type, and
+        what it is ("", a file; "@", a link; "/", a directory). (Found when
+        first asked, not when the class is defined: an entry's type may be
+        a Directory defined below it. The maker's loader asks.)"""
+        if "_entries" in cls.__dict__:
+            return cls.__dict__["_entries"]  # type: ignore[no-any-return]
+        found: dict[str, tuple[str, Any, str]] = {}
+        for attr in dir(cls):
+            method = getattr(cls, attr, None)
+            name = getattr(method, _ENTRY, None)
+            if name is None:
+                continue
+            where = f"{cls.__name__}.{attr}"
+            if not name or "/" in name or name in (".", ".."):
+                fail(f"{where}: {name!r} isn't a name")
+            if name in found:
+                fail(f"{cls.__name__} has two entries named {name!r}: {found[name][0]} and {attr}")
+            try:
+                hints = typing.get_type_hints(method)
+            except NameError as e:
+                fail(f"{where}'s type isn't defined: {e}")
+            if "return" not in hints:
+                fail(f"{where} doesn't say what {name} is: declare the type it returns")
+            t = hints["return"]
+            if isinstance(t, type) and issubclass(t, Directory):
+                kind = "/"
+            elif t in _KINDS:
+                kind = _KINDS[t]
+            else:
+                fail(f"{where} returns {getattr(t, '__name__', t)}, which an entry can't be "
+                     f"(one of {', '.join(k.__name__ for k in _KINDS)}, or a Directory)")
+            found[name] = (attr, t, kind)
+        setattr(cls, "_entries", found)
+        return found
+
+    def __init__(self, req: Request, **dirs: MountPath | None) -> None:
+        super().__init__(req)
+        declared = typing.get_type_hints(type(self))
+        for k, v in dirs.items():
+            if k in declared and v is not None:
+                setattr(self, k, v)
+
+    @classmethod
+    def nested(cls) -> set[type["Directory"]]:
+        """the Directories its entries are"""
+        return {t for _, t, _ in cls.entries().values() if isinstance(t, type) and issubclass(t, Directory)}
+
+    def at(self, name: str) -> Path:
+        """where its entry `name` goes: req.out(name), or, if it's nested,
+        in the directory it's written to"""
+        return self._at / name if self._at is not None else self.req.out(name)
+
+    async def list(self) -> Names:
+        return [name + kind for name, (_, _, kind) in self.entries().items()]
+
+    async def produce(self, name: str) -> None:
+        if name not in self.entries():
+            fail(f"{type(self).__name__} has no entry {name!r}")
+        await self._write(name)
+
+    async def _write(self, name: str) -> None:
+        attr, t, _ = self.entries()[name]
+        value = getattr(self, attr)()
+        if inspect.isawaitable(value):
+            value = await value
+        out = self.at(name)
+        where = f"{type(self).__name__}.{attr}"
+        # (exactly its type: a bool is an int, to Python, but not here)
+        if not (isinstance(value, t) if t is Path or issubclass(t, Directory) else type(value) is t):
+            fail(f"{where} returned {type(value).__name__}, not {t.__name__}")
+        match value:
+            case File():
+                out.write_bytes(value.data)
+            case bool():
+                out.write_text("true\n" if value else "false\n")
+            case str():
+                out.write_text(value)
+            case bytes():
+                out.write_bytes(value)
+            case int() | float():
+                out.write_text(f"{value}\n")
+            case Link():
+                out.symlink_to(value.target)
+            case Directory():
+                out.mkdir()
+                value._at = out
+                for n in value.entries():
+                    await value._write(n)
+            case Path() if value == out and out.is_dir():
+                pass
+            case _:
+                fail(f"{where} returned {value}, not the directory it wrote, {out}")
+
+
 # by maker directory: its code's version (see _version), and its class
 _loaded: dict[str, tuple[tuple[tuple[str, int, int, int], ...], type[Maker]]] = {}
 _count = 0
@@ -502,6 +685,9 @@ def _maker(d: Path) -> type[Maker]:
     spec.loader.exec_module(module)
     found = [c for c in vars(module).values()
              if isinstance(c, type) and issubclass(c, Maker) and c is not Maker and c.__module__ == pkg]
+    # (a Directory another returns is part of it, not a maker; and each's
+    # entries are found now, so a wrong one fails the maker)
+    found = [c for c in found if not any(issubclass(o, Directory) and c in o.nested() for o in found)]
     if len(found) != 1:
         fail(f"{d / 'maker.py'} defines {len(found)} makers, not one")
     _loaded[key] = (v, found[0])
