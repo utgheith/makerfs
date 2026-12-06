@@ -1,7 +1,7 @@
 # makes a directory with a maker of its own
 import makerfs
 
-INNER = '''import makerfs
+INNER = """import makerfs
 
 
 class Inner(makerfs.Maker):
@@ -11,7 +11,7 @@ class Inner(makerfs.Maker):
     async def produce(self, name: str) -> None:
         if name == "leaf.txt":
             self.req.out("leaf.txt").write_text("leaf from the inner maker\\n")
-'''
+"""
 
 
 class Nested(makerfs.Maker):

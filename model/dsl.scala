@@ -1,5 +1,3 @@
-//> using scala 3.8.4
-
 // A small language, embedded in Scala, for writing makerfs's behavior as a
 // formal model: one description that can be both
 //
@@ -29,9 +27,9 @@ type State = Map[String, Any]
 
 def quote(s: String): String =
   "\"" + s.flatMap {
-    case '"' => "\\\""
+    case '"'  => "\\\""
     case '\\' => "\\\\"
-    case c => c.toString
+    case c    => c.toString
   } + "\""
 
 // T, as Quint has it: its type, and a value's literal
@@ -56,7 +54,8 @@ object Q:
   given [K, V](using k: Q[K], v: Q[V]): Q[Map[K, V]] =
     Q(s"${k.ty} -> ${inner(v.ty)}")(m =>
       if m.isEmpty then "Map()"
-      else m.toList.map((a, b) => s"${k.show(a)} -> ${v.show(b)}").sorted.mkString("Map(", ", ", ")"))
+      else m.toList.map((a, b) => s"${k.show(a)} -> ${v.show(b)}").sorted.mkString("Map(", ", ", ")")
+    )
   given [A, B](using a: Q[A], b: Q[B]): Q[(A, B)] =
     Q(s"(${a.ty}, ${b.ty})")((x, y) => s"(${a.show(x)}, ${b.show(y)})")
 
@@ -86,9 +85,10 @@ object Env:
     val old = values.get(id)
     values(id) = v
     try f
-    finally old match
-      case Some(o) => values(id) = o
-      case None => values.remove(id)
+    finally
+      old match
+        case Some(o) => values(id) = o
+        case None    => values -= id
 
 given Conversion[Int, E[BigInt]] = i => E.lit(BigInt(i))
 given Conversion[String, E[String]] = s => E.lit(s)
@@ -101,14 +101,15 @@ def lit[T: Q](v: T): E[T] = E.lit(v)
 private def lam[A: Q, B](f: E[A] => E[B]): (State => A => B, Int => String) =
   val id = Env.fresh()
   lazy val body = f(E.bound[A](id))
-  (s => a => Env.bind(id, a)(body.run(s)),
-   d => { val x = s"x$d"; s"$x => ${f(E.name[A](x)).text(d + 1)}" })
+  (s => a => Env.bind(id, a)(body.run(s)), d => { val x = s"x$d"; s"$x => ${f(E.name[A](x)).text(d + 1)}" })
 
 private def lam2[A: Q, B: Q, C](f: (E[A], E[B]) => E[C]): (State => (A, B) => C, Int => String) =
   val (i, j) = (Env.fresh(), Env.fresh())
   lazy val body = f(E.bound[A](i), E.bound[B](j))
-  (s => (a, b) => Env.bind(i, a)(Env.bind(j, b)(body.run(s))),
-   d => { val (x, y) = (s"a$d", s"x$d"); s"($x, $y) => ${f(E.name[A](x), E.name[B](y)).text(d + 1)}" })
+  (
+    s => (a, b) => Env.bind(i, a)(Env.bind(j, b)(body.run(s))),
+    d => { val (x, y) = (s"a$d", s"x$d"); s"($x, $y) => ${f(E.name[A](x), E.name[B](y)).text(d + 1)}" }
+  )
 
 private def infix[A, B, C: Q](a: E[A], op: String, b: E[B])(f: (A, B) => C): E[C] =
   E(s => f(a.run(s), b.run(s)), d => s"(${a.text(d)} $op ${b.text(d)})")
@@ -138,6 +139,8 @@ extension (a: E[Boolean])
 private def method[A, C: Q](a: E[A], m: String, args: (Int => String)*)(f: State => C): E[C] =
   E(f, d => s"${a.text(d)}.$m(${args.map(_(d)).mkString(", ")})")
 
+// (T: Q, in these extensions: only what the model's types are, whether or
+// not a method needs Q's evidence itself: see project.scala's -Wconf)
 extension [T: Q](a: E[Set[T]])
   def contains(x: E[T]): E[Boolean] = method(a, "contains", x.text)(s => a.run(s)(x.run(s)))
   def union(b: E[Set[T]]): E[Set[T]] = method(a, "union", b.text)(s => a.run(s) | b.run(s))
@@ -153,18 +156,18 @@ extension [T: Q](a: E[Set[T]])
   def mapBy[V: Q](f: E[T] => E[V]): E[Map[T, V]] =
     val (r, t) = lam(f); method(a, "mapBy", t)(s => a.run(s).map(x => x -> r(s)(x)).toMap)
 
-extension [T: Q](a: E[Set[Set[T]]])
-  def flatten: E[Set[T]] = method(a, "flatten")(s => a.run(s).flatten)
+extension [T: Q](a: E[Set[Set[T]]]) def flatten: E[Set[T]] = method(a, "flatten")(s => a.run(s).flatten)
 
 extension [K: Q, V: Q](m: E[Map[K, V]])
   def apply(k: E[K]): E[V] =
-    method(m, "get", k.text)(s => m.run(s).getOrElse(k.run(s), sys.error(s"${m.text(0)}: no ${k.run(s)}")))
+    method(m, "get", k.text)(s => m.run(s).getOrElse(k.run(s), sys.error(s"${m.text(0)}: no ${k.run(s).toString}")))
   // (set: a key it has, a new value; put: any key)
   def set(k: E[K], v: E[V]): E[Map[K, V]] =
     method(m, "set", k.text, v.text)(s =>
       val (mm, kk) = (m.run(s), k.run(s))
-      require(mm.contains(kk), s"${m.text(0)}.set: no $kk")
-      mm.updated(kk, v.run(s)))
+      require(mm.contains(kk), s"${m.text(0)}.set: no ${kk.toString}")
+      mm.updated(kk, v.run(s))
+    )
   def put(k: E[K], v: E[V]): E[Map[K, V]] = method(m, "put", k.text, v.text)(s => m.run(s).updated(k.run(s), v.run(s)))
   def keys: E[Set[K]] = method(m, "keys")(s => m.run(s).keySet)
 
@@ -258,13 +261,16 @@ abstract class Model(val name: String):
   protected def define[T](n: String, e: E[T]): E[T] =
     decls += (() => s"val $n = ${e.text(1)}")
     var last: Option[(State, T)] = None
-    E(s => last match
-        case Some((t, v)) if t eq s => v
-        case _ =>
-          val v = e.run(s)
-          last = Some(s -> v)
-          v,
-      _ => n)(using e.q)
+    E(
+      s =>
+        last match
+          case Some((t, v)) if t eq s => v
+          case _                      =>
+            val v = e.run(s)
+            last = Some(s -> v)
+            v,
+      _ => n
+    )(using e.q)
 
   protected def action[T](n: String, param: String)(body: E[T] => Act)(using q: Q[T]): E[T] => Act =
     decls += (() => s"action $n($param: ${q.ty}): bool = ${body(E.name(param)).text(1, "", vars.toList)}")
@@ -288,7 +294,8 @@ abstract class Model(val name: String):
 
   // (and allInvariants, every invariant at once: quint run --invariant=allInvariants)
   def quint: String =
-    val all = decls.map(_()) :+ s"val allInvariants = ${if invs.isEmpty then "true" else invs.map(_._1).mkString(" and ")}"
+    val all =
+      decls.map(_()) :+ s"val allInvariants = ${if invs.isEmpty then "true" else invs.map(_._1).mkString(" and ")}"
     s"module $name {\n${all.map(_.linesIterator.map("  " + _).mkString("\n")).mkString("\n\n")}\n}\n"
 
   def show(s: State): String =
@@ -303,7 +310,7 @@ abstract class Model(val name: String):
     val parent = mutable.HashMap[State, Option[(State, String)]]()
     starts.foreach(s => parent(s) = None)
     def trace(s: State): List[(String, State)] = parent(s) match
-      case None => List("init" -> s)
+      case None         => List("init" -> s)
       case Some((p, l)) => trace(p) :+ (l -> s)
     def broken(s: State) = invs.collectFirst { case (n, e) if !e.run(s) => n }
     var frontier = starts.distinct

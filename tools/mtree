@@ -33,7 +33,6 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import mconfig  # noqa: E402
 import mformats  # noqa: E402
-import mformats  # noqa: E402
 
 # (as mtop's: on a terminal)
 RED, DIM, BLUE, PLAIN = "\x1b[31m", "\x1b[2m", "\x1b[1;34m", "\x1b[0m"
@@ -42,6 +41,7 @@ RED, DIM, BLUE, PLAIN = "\x1b[31m", "\x1b[2m", "\x1b[1;34m", "\x1b[0m"
 @dataclass
 class Node:
     """a directory, or a product, or both (a product with more below it)"""
+
     children: dict[str, "Node"] = field(default_factory=dict)
     # the product, if it is one: its status, and its directory in the store
     status: str | None = None
@@ -95,8 +95,11 @@ def lines_of(found: list[tuple[str, str]]) -> list[str]:
                 continue
             name, kind, version, status, pd, fp, reads = unesc(f[0]), *f[1:]
             tag, a, b = {
-                "product": ("c", d, name), "list": ("l", d, ""), "instances": ("n", d, ""),
-                "mkdir": ("m", d, ""), "source": ("s", join(d, name.removesuffix(" (source)")), ""),
+                "product": ("c", d, name),
+                "list": ("l", d, ""),
+                "instances": ("n", d, ""),
+                "mkdir": ("m", d, ""),
+                "source": ("s", join(d, name.removesuffix(" (source)")), ""),
                 "clock": ("k", name.removeprefix("(clock ").removesuffix(")"), ""),
                 "version": ("v", d, ""),
             }.get(kind, ("", "", ""))
@@ -127,8 +130,10 @@ def unit_lines(store: Path) -> list[str]:
     except (OSError, ValueError):
         major = None
     if major != 2 or not (store / "units" / "(state)").exists():
-        sys.exit(f"{Path(sys.argv[0]).name}: {ws} isn't a makerfs workspace this reads"
-                 " (no store.json of version 2, or no state yet)")
+        sys.exit(
+            f"{Path(sys.argv[0]).name}: {ws} isn't a makerfs workspace this reads"
+            " (no store.json of version 2, or no state yet)"
+        )
     return lines_of(file_units(store))
 
 
@@ -149,7 +154,9 @@ def load(store: Path) -> tuple[Node, set[str], int]:
         if d in ("products", "inner"):
             d = "/".join(x for x in (d, unesc(a)) if x)
         elif d == "lists":
-            d = "/".join(x for x in ("lists", unesc(a), {"l": "(list)", "n": "(instances)", "v": "(version)"}[tag]) if x)
+            d = "/".join(
+                x for x in ("lists", unesc(a), {"l": "(list)", "n": "(instances)", "v": "(version)"}[tag]) if x
+            )
         if d != "-":
             used.add(d)
         if tag != "c":
@@ -275,8 +282,10 @@ def leftovers(store: Path, used: set[str], units: int, sizes: bool) -> list[str]
 
     if orphans:
         total = f", {human(sum(du(store / o) for o in orphans))}" if sizes else ""
-        out.append(f"{len(orphans)} director{'y' if len(orphans) == 1 else 'ies'} no unit refers to{total} "
-                   "(removed at the next mount)")
+        out.append(
+            f"{len(orphans)} director{'y' if len(orphans) == 1 else 'ies'} no unit refers to{total} "
+            "(removed at the next mount)"
+        )
     out.append(f"{errs} production logs (production_logs/){f', {human(err_bytes)}' if sizes else ''}, of {units} units")
     for d in ("trash", "tmp"):
         if (store / d).is_dir():
@@ -287,8 +296,9 @@ def leftovers(store: Path, used: set[str], units: int, sizes: bool) -> list[str]
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="what's in a makerfs store, as tree draws it",
-                                 argument_default=argparse.SUPPRESS)
+    ap = argparse.ArgumentParser(
+        description="what's in a makerfs store, as tree draws it", argument_default=argparse.SUPPRESS
+    )
     ap.add_argument("workspace", nargs="?")
     ap.add_argument("path", nargs="?")
     ap.add_argument("-L", type=int, metavar="N", dest="depth", help="only N levels (0: all)")
@@ -305,11 +315,16 @@ def main() -> None:
         top = top.children[name]
     tally(top, store, a.sizes)
     p = Printer(a.depth or None, a.dirs, a.sizes, sys.stdout.isatty())
-    print(p.describe(a.path.strip("/") or ".", top, False) if a.path else
-          (f"[{human(top.size):>6}]  ." if a.sizes else "."))
+    print(
+        p.describe(a.path.strip("/") or ".", top, False)
+        if a.path
+        else (f"[{human(top.size):>6}]  ." if a.sizes else ".")
+    )
     p.draw(top, "", 1)
     # (all of PATH's products, drawn or not: as -d and -L leave them out)
-    print(f"\n{p.ndirs} director{'y' if p.ndirs == 1 else 'ies'}, {top.products} product{'' if top.products == 1 else 's'}")
+    print(
+        f"\n{p.ndirs} director{'y' if p.ndirs == 1 else 'ies'}, {top.products} product{'' if top.products == 1 else 's'}"
+    )
     if not a.path:
         for line in leftovers(store, used, units, a.sizes):
             print(line)

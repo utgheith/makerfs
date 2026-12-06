@@ -39,13 +39,13 @@ import argparse
 import os
 import sys
 import tomllib
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any, Callable, NoReturn, TypeVar
+from typing import Any, NoReturn
 
 import mformats
 
 LOCAL = Path("local.toml")
-T = TypeVar("T")
 
 
 class Error(Exception):
@@ -58,16 +58,29 @@ def _key(a: argparse.Action) -> str:
 
 def _typed(base: Any, value: Any, where: str) -> Any:
     """`value`, checked against `base`, TOOL.toml's"""
+
     def number(v: Any) -> bool:
         return isinstance(v, (int, float)) and not isinstance(v, bool)
 
-    ok = (isinstance(value, bool) if isinstance(base, bool)
-          else number(value) if number(base)
-          else isinstance(value, list) if isinstance(base, list)
-          else isinstance(value, str))
+    ok = (
+        isinstance(value, bool)
+        if isinstance(base, bool)
+        else number(value)
+        if number(base)
+        else isinstance(value, list)
+        if isinstance(base, list)
+        else isinstance(value, str)
+    )
     if not ok:
-        kind = ("true or false" if isinstance(base, bool) else "a number" if isinstance(base, (int, float))
-                else "an array" if isinstance(base, list) else "a string")
+        kind = (
+            "true or false"
+            if isinstance(base, bool)
+            else "a number"
+            if isinstance(base, (int, float))
+            else "an array"
+            if isinstance(base, list)
+            else "a string"
+        )
         raise Error(f"{where}: {kind}, as its default is, not {value!r}")
     return value
 
@@ -112,18 +125,20 @@ def layers(name: str, home: Path) -> tuple[dict[str, Any], dict[str, Any]]:
             settings[k] = _typed(base[k], v, f"{LOCAL}: [{name}] {k}")
     for var, text in sorted(os.environ.items()):
         if var.startswith(f"{name}."):
-            k = var[len(name) + 1:]
+            k = var[len(name) + 1 :]
             if k not in base:
                 raise Error(f"${var}: {k} isn't one of {name}'s (see {base_file})")
             settings[k] = _from_env(base[k], text, f"${var}")
     return base, settings
 
 
-def settings(ap: argparse.ArgumentParser, name: str, line: dict[str, Any], placed: list[str],
-             placed_given: bool) -> dict[str, Any]:
+def settings(
+    ap: argparse.ArgumentParser, name: str, line: dict[str, Any], placed: list[str], placed_given: bool
+) -> dict[str, Any]:
     """the four layers' settings, `line` the command line's (by key);
     `placed`, the keys of what's given by place, which are TOOL.toml's
     unless the command line gives them, if it gives any of them"""
+
     def fail(why: str) -> NoReturn:
         ap.error(why)
 
@@ -145,23 +160,24 @@ def settings(ap: argparse.ArgumentParser, name: str, line: dict[str, Any], place
     return merged
 
 
-def _merged(ap: argparse.ArgumentParser, name: str, required: tuple[str, ...]
-            ) -> tuple[dict[str, Any], dict[str, argparse.Action]]:
+def _merged(
+    ap: argparse.ArgumentParser, name: str, required: tuple[str, ...]
+) -> tuple[dict[str, Any], dict[str, argparse.Action]]:
     """the four layers' settings (by key), and ap's actions (by key)"""
     assert ap.argument_default is argparse.SUPPRESS, "TOOL.toml has the defaults"
     line = vars(ap.parse_args())
     actions = {_key(a): a for a in ap._actions if a.dest != "help"}
     placed = [k for k, a in actions.items() if not a.option_strings]
-    s = settings(ap, name, {k.replace("_", "-"): v for k, v in line.items()}, placed,
-                 any(k in line for k in placed))
+    s = settings(ap, name, {k.replace("_", "-"): v for k, v in line.items()}, placed, any(k in line for k in placed))
     for k in required:
         if s[k] in ("", []):
             ap.error(f"{k} is required: on the command line, in {LOCAL} ([{name}] {k} = ...), or as {name}.{k}=...")
     return s, actions
 
 
-def load(ap: argparse.ArgumentParser, name: str, decode: Callable[[Any, str], T],
-         required: tuple[str, ...] = ()) -> T:
+def load[T](
+    ap: argparse.ArgumentParser, name: str, decode: Callable[[Any, str], T], required: tuple[str, ...] = ()
+) -> T:
     """ap's settings, in the four layers, as `decode` has them: a format's
     from_json (tools/mformats.py, generated from schema/formats.scala,
     where the tool's settings are a case class). TOOL.toml is decoded
@@ -188,8 +204,10 @@ def skeleton(files: list[Path]) -> str:
     """local.toml, a [TOOL] table each for files (TOOL.toml), its settings
     commented out: TOOL.toml but its opening comment, a setting's line
     behind a #"""
-    out = ["# local.toml: this directory's settings, a [TOOL] table each, over",
-           "# TOOL.toml's (see mconfig.py). Uncomment what's to differ."]
+    out = [
+        "# local.toml: this directory's settings, a [TOOL] table each, over",
+        "# TOOL.toml's (see mconfig.py). Uncomment what's to differ.",
+    ]
     for f in files:
         read(f)  # (one that isn't TOML: said)
         lines = f.read_text().splitlines()

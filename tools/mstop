@@ -135,8 +135,9 @@ def left(seen: dict[int, str]) -> dict[int, str]:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
-                                 argument_default=argparse.SUPPRESS)
+    ap = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter, argument_default=argparse.SUPPRESS
+    )
     ap.add_argument("--timeout", type=float, help="stop it at once after this many seconds (0: wait)")
     ap.add_argument("workspace", nargs="?")
     # (its settings: schema/formats.scala's Mstop)
@@ -146,8 +147,12 @@ def main() -> int:
     if given is None:
         found = mounts()
         if len(found) != 1:
-            print(f"mstop: {len(found)} makerfs mounted{': ' if found else ''}"
-                  f"{', '.join(map(str, found))}; which?" if found else "mstop: no makerfs mounted", file=sys.stderr)
+            print(
+                f"mstop: {len(found)} makerfs mounted{': ' if found else ''}{', '.join(map(str, found))}; which?"
+                if found
+                else "mstop: no makerfs mounted",
+                file=sys.stderr,
+            )
             return 2
         given = found[0]
     mount = given.resolve()
@@ -158,13 +163,16 @@ def main() -> int:
     # (a makerfs from before mstop doesn't say, and SIGUSR1 would kill it
     # outright, killing what it's making)
     if "pid" not in totals or "store" not in totals:
-        print(f"mstop: the makerfs at {mount} is older than mstop: it can only be stopped at once (^C)",
-              file=sys.stderr)
+        print(
+            f"mstop: the makerfs at {mount} is older than mstop: it can only be stopped at once (^C)", file=sys.stderr
+        )
         return 2
     pid, store = int(str(totals["pid"])), str(totals["store"])
     seen = processes(pid, store)
-    print(f"mstop: makerfs {pid} at {mount}: {making} being made, {threads(pid)} threads, "
-          f"{plural(len(seen) - 1, 'process', 'processes')} of its own")
+    print(
+        f"mstop: makerfs {pid} at {mount}: {making} being made, {threads(pid)} threads, "
+        f"{plural(len(seen) - 1, 'process', 'processes')} of its own"
+    )
 
     # (^C, from now on: the first, while makerfs waits for what's being
     # made, stops it at once, as --timeout does, and what's after goes on;
@@ -177,8 +185,10 @@ def main() -> int:
             # (a second before the first was acted on: it's still stopped)
             if not stopping and started(pid) == seen[pid]:
                 os.kill(pid, signal.SIGTERM)
-            print(f"{chr(10) if drawn else ''}mstop: ^C: not waiting any longer"
-                  f"{f' (makerfs {pid} is still stopping)' if started(pid) == seen[pid] else ''}")
+            print(
+                f"{chr(10) if drawn else ''}mstop: ^C: not waiting any longer"
+                f"{f' (makerfs {pid} is still stopping)' if started(pid) == seen[pid] else ''}"
+            )
             sys.exit(130)
         asked.append(1)
 
@@ -223,8 +233,9 @@ def main() -> int:
         late = bool(a.timeout) and time.monotonic() - start > a.timeout
         if (late or asked) and not forced:
             why = "^C" if asked else f"not stopped after {a.timeout:g}s"
-            print(f"{chr(10) if drawn else ''}mstop: {why}: stopping it at once "
-                  "(what's being made is kept as not made)")
+            print(
+                f"{chr(10) if drawn else ''}mstop: {why}: stopping it at once (what's being made is kept as not made)"
+            )
             os.kill(pid, signal.SIGTERM)
             forced = stopping = True
             drawn = False
@@ -251,8 +262,10 @@ def main() -> int:
         print(f"mstop: {mount} is still mounted")
         ok = False
     if ok:
-        print(f"mstop: all gone: makerfs and its threads, and {plural(len(seen) - 1, 'process', 'processes')} "
-              "of its own; unmounted")
+        print(
+            f"mstop: all gone: makerfs and its threads, and {plural(len(seen) - 1, 'process', 'processes')} "
+            "of its own; unmounted"
+        )
     return 0 if ok else 1
 
 

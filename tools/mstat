@@ -43,9 +43,23 @@ import mformats  # noqa: E402
 
 COLUMNS = [
     # (name, width)
-    ("req/s", 8), ("ms", 6), ("look/s", 8), ("read/s", 8), ("rMB/s", 7), ("write/s", 8), ("wMB/s", 7),
-    ("ask/s", 7), ("hit%", 5), ("made/s", 7), ("chg/s", 6), ("same/s", 7), ("fail/s", 7),
-    ("work", 5), ("wait", 5), ("happy", 6), ("sad", 5),
+    ("req/s", 8),
+    ("ms", 6),
+    ("look/s", 8),
+    ("read/s", 8),
+    ("rMB/s", 7),
+    ("write/s", 8),
+    ("wMB/s", 7),
+    ("ask/s", 7),
+    ("hit%", 5),
+    ("made/s", 7),
+    ("chg/s", 6),
+    ("same/s", 7),
+    ("fail/s", 7),
+    ("work", 5),
+    ("wait", 5),
+    ("happy", 6),
+    ("sad", 5),
 ]
 # (a header every so many lines, as vmstat's)
 REPEAT = 20
@@ -65,7 +79,9 @@ def snapshot(mount: Path) -> dict[str, Any]:
     return t
 
 
-def rates(now: dict[str, Any], then: dict[str, Any] | None) -> tuple[list[float | None], dict[str, tuple[float, float]]]:
+def rates(
+    now: dict[str, Any], then: dict[str, Any] | None
+) -> tuple[list[float | None], dict[str, tuple[float, float]]]:
     """the columns' values, and each kind of request's (a second, ms each):
     what changed from `then` to `now`, a second on average (from the mount,
     with no `then`)"""
@@ -89,12 +105,23 @@ def rates(now: dict[str, Any], then: dict[str, Any] | None) -> tuple[list[float 
 
     asked = d("hits") + d("made")
     row = [
-        count / secs, took / count * 1e3 if count else None,
-        per("lookup"), per("read"), d("read_bytes") / secs / 1e6, per("write"), d("written_bytes") / secs / 1e6,
-        asked / secs, 100 * d("hits") / asked if asked else None, d("made") / secs,
-        d("changed") / secs, d("unchanged") / secs, d("failed") / secs,
-        now["work"], now["wait"],
-        now.get("happy", 0) - (then or {}).get("happy", 0), now.get("sad", 0) - (then or {}).get("sad", 0),
+        count / secs,
+        took / count * 1e3 if count else None,
+        per("lookup"),
+        per("read"),
+        d("read_bytes") / secs / 1e6,
+        per("write"),
+        d("written_bytes") / secs / 1e6,
+        asked / secs,
+        100 * d("hits") / asked if asked else None,
+        d("made") / secs,
+        d("changed") / secs,
+        d("unchanged") / secs,
+        d("failed") / secs,
+        now["work"],
+        now["wait"],
+        now.get("happy", 0) - (then or {}).get("happy", 0),
+        now.get("sad", 0) - (then or {}).get("sad", 0),
     ]
     return row, by_op
 
@@ -120,13 +147,13 @@ def line(row: list[float | None], stamped: bool) -> str:
 
 
 def ops_lines(by_op: dict[str, tuple[float, float]]) -> list[str]:
-    return [f"  {op:<10}{n:>10.1f}/s {ms:>9.2f}ms" for op, (n, ms) in
-            sorted(by_op.items(), key=lambda x: -x[1][0])]
+    return [f"  {op:<10}{n:>10.1f}/s {ms:>9.2f}ms" for op, (n, ms) in sorted(by_op.items(), key=lambda x: -x[1][0])]
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="like iostat, but what a makerfs mount does",
-                                 argument_default=argparse.SUPPRESS)
+    ap = argparse.ArgumentParser(
+        description="like iostat, but what a makerfs mount does", argument_default=argparse.SUPPRESS
+    )
     ap.add_argument("workspace", nargs="?", help="(its mount, WORKSPACE/mount, is counted)")
     ap.add_argument("interval", type=float, nargs="?", help="seconds between lines (0: one line)")
     ap.add_argument("count", type=int, nargs="?", help="how many lines (0: until ^C)")

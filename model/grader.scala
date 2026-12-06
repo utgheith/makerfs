@@ -63,10 +63,11 @@ object Grader extends Tree:
       (for t <- tests; n <- iterations yield (t, n)).foldLeft(setOf[String]("iterations", "test/bob")) {
         case (acc, (t, n)) => acc.union(when(there(t, c) && wanted(n, c))(setOf(run(s, t, n)), emptySet[String]))
       }
+    case _ => sys.error(s"$p: not a product")
 
   override def effects(source: String): Set[String] =
     val reports = students.map("report/" + _).toSet
     source.split("/").toList match
       case List("commit", s) => runs.filter(_.startsWith(s"run/$s/")).toSet + s"report/$s"
-      case List("test", t) => runs.filter(_.split("/")(2) == t).toSet ++ reports
-      case _ => runs.filter(_.endsWith("/1")).toSet ++ reports
+      case List("test", t)   => runs.filter(_.split("/")(2) == t).toSet ++ reports
+      case _                 => runs.filter(_.endsWith("/1")).toSet ++ reports

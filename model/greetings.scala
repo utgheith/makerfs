@@ -18,18 +18,17 @@ object Greetings extends Tree:
   def max = Map[String, BigInt]("names" -> 2, "style" -> 1, "greeting" -> 1, "formal" -> 1)
 
   def deps(p: String, bug: String, c: String => E[Content]): E[Set[String]] = p match
-    case "list" => setOf("names")
-    case "count" => setOf("list")
+    case "list"    => setOf("names")
+    case "count"   => setOf("list")
     case "summary" => setOf("count")
-    case "alice" =>
+    case "alice"   =>
       // (style's content is its version: even, greeting; odd, formal)
-      when(c("style").exists(t => t._2 % 2 === 1))(
-        setOf("style", "list", "formal"), setOf("style", "list", "greeting"))
+      when(c("style").exists(t => t._2 % 2 === 1))(setOf("style", "list", "formal"), setOf("style", "list", "greeting"))
 
   override def output(p: String, c: String => E[Content]): Option[E[Content]] = p match
     case "count" => Some(c("list").map(t => tup(t._1, t._2 / 2)))
-    case _ => None
+    case _       => None
 
   override def declared(p: String, c: String => E[Content]): E[Set[String]] = p match
     case "alice" => setOf("style", "list")
-    case _ => deps(p, "", c)
+    case _       => deps(p, "", c)

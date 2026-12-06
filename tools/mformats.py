@@ -2,14 +2,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any, Callable, TypeVar
+from typing import Any
 
-T = TypeVar("T")
-A = TypeVar("A")
-B = TypeVar("B")
-C = TypeVar("C")
-Decoder = Callable[[Any, str], T]
+type Decoder[T] = Callable[[Any, str], T]
 
 
 def _bool(v: Any, at: str) -> bool:
@@ -36,21 +33,23 @@ def _str(v: Any, at: str) -> str:
     return v
 
 
-def _opt(f: Decoder[T]) -> Decoder[T | None]:
+def _opt[T](f: Decoder[T]) -> Decoder[T | None]:
     return lambda v, at: None if v is None else f(v, at)
 
 
-def _list(f: Decoder[T]) -> Decoder[list[T]]:
+def _list[T](f: Decoder[T]) -> Decoder[list[T]]:
     def d(v: Any, at: str) -> list[T]:
         if not isinstance(v, list):
             raise ValueError(f"{at}: not an array: {v!r}")
         return [f(x, f"{at}[{i}]") for i, x in enumerate(v)]
+
     return d
 
 
-def _dict(f: Decoder[T]) -> Decoder[dict[str, T]]:
+def _dict[T](f: Decoder[T]) -> Decoder[dict[str, T]]:
     def d(v: Any, at: str) -> dict[str, T]:
         return {k: f(x, f"{at}.{k}") for k, x in _object(v, at).items()}
+
     return d
 
 
@@ -78,11 +77,11 @@ def _field(o: dict[str, Any], name: str, at: str) -> Any:
     return o[name]
 
 
-
-def _tuple2(f0: Decoder[A], f1: Decoder[B]) -> Decoder[tuple[A, B]]:
+def _tuple2[A, B](f0: Decoder[A], f1: Decoder[B]) -> Decoder[tuple[A, B]]:
     def d(v: Any, at: str) -> tuple[A, B]:
         a = _array(v, at, 2)
         return (f0(a[0], f"{at}[0]"), f1(a[1], f"{at}[1]"))
+
     return d
 
 
@@ -92,6 +91,7 @@ class Store:
     WORKSPACE/store.json: the workspace's superblock (as a file system's),
     what says a directory is a makerfs workspace (see src/main.rs, META).
     """
+
     mount_path: str | None
     """
     where it's mounted, absolute, while it is; null when it isn't (a
@@ -129,6 +129,7 @@ class Makerfs:
     where makerfs is run. Under mpod, workspace and memory are mpod's (given
     on makerfs's command line).
     """
+
     workspace: str
     """
     The workspace: a directory of tree (the tree to mount, or a link to it,
@@ -170,7 +171,15 @@ class Makerfs:
         )
 
     def to_json(self) -> dict[str, Any]:
-        return {"workspace": self.workspace, "memory": self.memory, "clean": self.clean, "prune": self.prune, "refresh": [x0 for x0 in self.refresh], "refresh-all": self.refresh_all, "retry-failed": self.retry_failed}
+        return {
+            "workspace": self.workspace,
+            "memory": self.memory,
+            "clean": self.clean,
+            "prune": self.prune,
+            "refresh": [x0 for x0 in self.refresh],
+            "refresh-all": self.refresh_all,
+            "retry-failed": self.retry_failed,
+        }
 
 
 @dataclass
@@ -181,6 +190,7 @@ class Mdeps:
     mdeps.KEY=VALUE, and the command line (see tools/mconfig.py). "" is a
     setting not set. Relative paths are from where mdeps is run.
     """
+
     workspace: str
     """The workspace (WORKSPACE on the command line)."""
     path: str
@@ -219,6 +229,7 @@ class Mpod:
     mpod.KEY=VALUE, and the command line (see tools/mconfig.py). "" is a
     setting not set. Relative paths are from where mpod is run.
     """
+
     image: str
     """
     What to run in: an image, published or local (--image); one of it and
@@ -281,7 +292,24 @@ class Mpod:
     @staticmethod
     def from_json(v: Any, at: str = "Mpod") -> Mpod:
         o = _object(v, at)
-        _only(o, ("image", "dockerfile", "pull", "script", "args", "workspace", "keep", "keep-days", "memory", "timeout", "share", "path"), at)
+        _only(
+            o,
+            (
+                "image",
+                "dockerfile",
+                "pull",
+                "script",
+                "args",
+                "workspace",
+                "keep",
+                "keep-days",
+                "memory",
+                "timeout",
+                "share",
+                "path",
+            ),
+            at,
+        )
         return Mpod(
             image=_str(_field(o, "image", at), f"{at}.image"),
             dockerfile=_str(_field(o, "dockerfile", at), f"{at}.dockerfile"),
@@ -298,7 +326,20 @@ class Mpod:
         )
 
     def to_json(self) -> dict[str, Any]:
-        return {"image": self.image, "dockerfile": self.dockerfile, "pull": self.pull, "script": self.script, "args": [x0 for x0 in self.args], "workspace": self.workspace, "keep": self.keep, "keep-days": self.keep_days, "memory": self.memory, "timeout": self.timeout, "share": [x0 for x0 in self.share], "path": [x0 for x0 in self.path]}
+        return {
+            "image": self.image,
+            "dockerfile": self.dockerfile,
+            "pull": self.pull,
+            "script": self.script,
+            "args": [x0 for x0 in self.args],
+            "workspace": self.workspace,
+            "keep": self.keep,
+            "keep-days": self.keep_days,
+            "memory": self.memory,
+            "timeout": self.timeout,
+            "share": [x0 for x0 in self.share],
+            "path": [x0 for x0 in self.path],
+        }
 
 
 @dataclass
@@ -309,6 +350,7 @@ class Mrmdir:
     environment's mrmdir.KEY=VALUE, and the command line (see
     tools/mconfig.py). Relative paths are from where mrmdir is run.
     """
+
     dir: list[str]
     """The directories to remove (required). On the command line: DIR..."""
     jobs: int
@@ -337,7 +379,12 @@ class Mrmdir:
         )
 
     def to_json(self) -> dict[str, Any]:
-        return {"dir": [x0 for x0 in self.dir], "jobs": self.jobs, "verbose": self.verbose, "drop-snapshots": self.drop_snapshots}
+        return {
+            "dir": [x0 for x0 in self.dir],
+            "jobs": self.jobs,
+            "verbose": self.verbose,
+            "drop-snapshots": self.drop_snapshots,
+        }
 
 
 @dataclass
@@ -349,6 +396,7 @@ class Msetup:
     tools/mconfig.py). "" is a setting not set. Relative paths are from where
     msetup is run.
     """
+
     makerfs: str
     """
     The makerfs repository, REPO[#BRANCH]; "": the origin of the checkout
@@ -382,7 +430,14 @@ class Msetup:
         )
 
     def to_json(self) -> dict[str, Any]:
-        return {"makerfs": self.makerfs, "account": [x0 for x0 in self.account], "pool": self.pool, "machine": self.machine, "start": self.start, "dry-run": self.dry_run}
+        return {
+            "makerfs": self.makerfs,
+            "account": [x0 for x0 in self.account],
+            "pool": self.pool,
+            "machine": self.machine,
+            "start": self.start,
+            "dry-run": self.dry_run,
+        }
 
 
 @dataclass
@@ -394,6 +449,7 @@ class Mstat:
     setting not set. Relative paths are from where mstat is run. On the
     command line: WORKSPACE [INTERVAL [COUNT]].
     """
+
     workspace: str
     """The workspace whose mount (WORKSPACE/mount) to count."""
     interval: float
@@ -424,7 +480,14 @@ class Mstat:
         )
 
     def to_json(self) -> dict[str, Any]:
-        return {"workspace": self.workspace, "interval": self.interval, "count": self.count, "o": self.o, "t": self.t, "y": self.y}
+        return {
+            "workspace": self.workspace,
+            "interval": self.interval,
+            "count": self.count,
+            "o": self.o,
+            "t": self.t,
+            "y": self.y,
+        }
 
 
 @dataclass
@@ -435,6 +498,7 @@ class Mstop:
     mstop.KEY=VALUE, and the command line (see tools/mconfig.py). "" is a
     setting not set. Relative paths are from where mstop is run.
     """
+
     workspace: str
     """
     The workspace whose makerfs to stop; "": the only makerfs mounted
@@ -468,6 +532,7 @@ class Mtop:
     mtop.KEY=VALUE, and the command line (see tools/mconfig.py). "" is a
     setting not set. Relative paths are from where mtop is run.
     """
+
     workspace: str
     """
     The workspace whose mount (WORKSPACE/mount) to watch (WORKSPACE on the
@@ -501,6 +566,7 @@ class Mtree:
     setting not set. Relative paths are from where mtree is run. On the
     command line: WORKSPACE [PATH].
     """
+
     workspace: str
     """The workspace (WORKSPACE)."""
     path: str
@@ -525,7 +591,13 @@ class Mtree:
         )
 
     def to_json(self) -> dict[str, Any]:
-        return {"workspace": self.workspace, "path": self.path, "depth": self.depth, "dirs": self.dirs, "sizes": self.sizes}
+        return {
+            "workspace": self.workspace,
+            "path": self.path,
+            "depth": self.depth,
+            "dirs": self.dirs,
+            "sizes": self.sizes,
+        }
 
 
 @dataclass
@@ -537,6 +609,7 @@ class Mzfs:
     setting not set. Relative paths are from where mzfs is run. On the
     command line: DATASET [MOUNTPOINT [OWNER]].
     """
+
     dataset: str
     """
     The ZFS file system to make, and its parents if they're missing

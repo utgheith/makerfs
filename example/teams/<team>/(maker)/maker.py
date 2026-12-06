@@ -22,7 +22,9 @@ class Team(makerfs.Directory):
         return 1
 
     async def names(self) -> makerfs.Names:
-        return [line.split()[0] for line in (await self.req.read_text("../inputs/teams.txt")).splitlines() if line.strip()]
+        return [
+            line.split()[0] for line in (await self.req.read_text("../inputs/teams.txt")).splitlines() if line.strip()
+        ]
 
     @entry("members.txt")
     async def members(self) -> bytes:

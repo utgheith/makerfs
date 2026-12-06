@@ -51,8 +51,8 @@ import ctypes
 import multiprocessing
 import multiprocessing.sharedctypes
 import os
-import shutil
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -98,8 +98,8 @@ def said(what: str, why: str) -> int:
 
 def at(path: str) -> None:
     if where is not None:
-        b = os.fsencode(path)[-(WHERE - 1):]
-        where[slot * WHERE:slot * WHERE + len(b) + 1] = b + b"\0"
+        b = os.fsencode(path)[-(WHERE - 1) :]
+        where[slot * WHERE : slot * WHERE + len(b) + 1] = b + b"\0"
 
 
 def numbered(next_slot: Any) -> None:
@@ -226,8 +226,10 @@ class Progress:
     def summary(self) -> str:
         files, dirs, errors = self.totals()
         took = time.monotonic() - self.start
-        return (f"mrmdir: {self.top}: {files:,} files and {dirs:,} directories removed in {took:.1f}s "
-                f"({files / max(took, 1e-9):,.0f} files/s)" + (f"; {errors:,} couldn't be, as said above" if errors else ""))
+        return (
+            f"mrmdir: {self.top}: {files:,} files and {dirs:,} directories removed in {took:.1f}s "
+            f"({files / max(took, 1e-9):,.0f} files/s)" + (f"; {errors:,} couldn't be, as said above" if errors else "")
+        )
 
     def lines(self, width: int, height: int) -> list[str]:
         now = time.monotonic()
@@ -235,16 +237,20 @@ class Progress:
         then, before = self.last
         self.last = (now, files)
         took = now - self.start
-        lines = [f"mrmdir {self.top}   {took:.1f}s   {self.stage}",
-                 f"removed: {files:,} files, {dirs:,} directories   now {(files - before) / max(now - then, 1e-9):,.0f}"
-                 f" files/s, all along {files / max(took, 1e-9):,.0f}   errors: {errors:,}",
-                 f"parts handed out: {self.done:,} of {self.parts:,} done", "",
-                 f"{'#':>4} {'files':>11} {'dirs':>8} {'errors':>6}  in"]
+        lines = [
+            f"mrmdir {self.top}   {took:.1f}s   {self.stage}",
+            f"removed: {files:,} files, {dirs:,} directories   now {(files - before) / max(now - then, 1e-9):,.0f}"
+            f" files/s, all along {files / max(took, 1e-9):,.0f}   errors: {errors:,}",
+            f"parts handed out: {self.done:,} of {self.parts:,} done",
+            "",
+            f"{'#':>4} {'files':>11} {'dirs':>8} {'errors':>6}  in",
+        ]
         for i in [*range(self.jobs), self.jobs]:
-            c = counts[i * COUNTS:i * COUNTS + COUNTS]
-            w = bytes(where[i * WHERE:(i + 1) * WHERE]).split(b"\0", 1)[0]
-            lines.append(f"{'main' if i == self.jobs else i + 1:>4} {c[0]:>11,} {c[1]:>8,} {c[2]:>6,}  "
-                         f"{os.fsdecode(w)}")
+            c = counts[i * COUNTS : i * COUNTS + COUNTS]
+            w = bytes(where[i * WHERE : (i + 1) * WHERE]).split(b"\0", 1)[0]
+            lines.append(
+                f"{'main' if i == self.jobs else i + 1:>4} {c[0]:>11,} {c[1]:>8,} {c[2]:>6,}  {os.fsdecode(w)}"
+            )
         return [line[:width] for line in lines[:height]]
 
     def run(self) -> None:
@@ -254,8 +260,10 @@ class Progress:
                 sys.stdout.write("\x1b[H\x1b[J" + "\n".join(self.lines(size.columns, size.lines - 1)))
             else:
                 files, dirs, errors = self.totals()
-                sys.stdout.write(f"{time.monotonic() - self.start:.0f}s {files:,} files {dirs:,} directories "
-                                 f"{errors:,} errors; parts {self.done:,}/{self.parts:,}\n")
+                sys.stdout.write(
+                    f"{time.monotonic() - self.start:.0f}s {files:,} files {dirs:,} directories "
+                    f"{errors:,} errors; parts {self.done:,}/{self.parts:,}\n"
+                )
             sys.stdout.flush()
 
 
@@ -280,7 +288,7 @@ def remove(top: str, jobs: int, progress: Progress | None = None, keep: bool = F
                 os.close(fd)
             errors += e
             read.append(path)
-            items += [("files", path, files[i:i + BATCH]) for i in range(0, len(files), BATCH)]
+            items += [("files", path, files[i : i + BATCH]) for i in range(0, len(files), BATCH)]
             below += [f"{path}/{d}" for d in dirs]
         frontier = below
     items += [("tree", os.path.dirname(p), [os.path.basename(p)]) for p in frontier]
@@ -315,8 +323,9 @@ def remove(top: str, jobs: int, progress: Progress | None = None, keep: bool = F
 
 def dataset_of(path: str) -> str | None:
     """the ZFS file system mounted at path, if one is"""
-    r = subprocess.run(["findmnt", "-n", "-o", "SOURCE,FSTYPE", "--mountpoint", os.path.abspath(path)],
-                       capture_output=True, text=True)
+    r = subprocess.run(
+        ["findmnt", "-n", "-o", "SOURCE,FSTYPE", "--mountpoint", os.path.abspath(path)], capture_output=True, text=True
+    )
     found = r.stdout.split()
     return found[0] if r.returncode == 0 and len(found) == 2 and found[1] == "zfs" else None
 
@@ -333,25 +342,32 @@ def mounted_below(path: str) -> list[str]:
 def rolled_back(given: str, path: str, dataset: str, drop: bool) -> bool:
     """path, emptied by rolling dataset back to its @empty, if it can be;
     if not, why not's said (but for no @empty), and it's False"""
+
     def why_not(why: str) -> bool:
         print(f"mrmdir: {given}: {why}: removing it file by file instead", file=sys.stderr)
         return False
 
-    r = subprocess.run(["zfs", "list", "-H", "-d", "1", "-t", "snapshot", "-s", "createtxg", "-o", "name",
-                        dataset], capture_output=True, text=True)
+    r = subprocess.run(
+        ["zfs", "list", "-H", "-d", "1", "-t", "snapshot", "-s", "createtxg", "-o", "name", dataset],
+        capture_output=True,
+        text=True,
+    )
     names = r.stdout.split()
     empty = f"{dataset}@empty"
     if r.returncode != 0 or empty not in names:
         return False
-    newer = names[names.index(empty) + 1:]
+    newer = names[names.index(empty) + 1 :]
     below = mounted_below(path)
     if below:
-        return why_not(f"{below[0]}{f' and {len(below) - 1} more' if len(below) > 1 else ''} mounted below it "
-                       "(left, as they'd be)")
+        return why_not(
+            f"{below[0]}{f' and {len(below) - 1} more' if len(below) > 1 else ''} mounted below it (left, as they'd be)"
+        )
     if newer and not drop:
-        return why_not(f"a rollback to @empty would destroy {len(newer)} newer snapshot"
-                       f"{'s' if len(newer) > 1 else ''} ({newer[-1].split('@', 1)[1]}"
-                       f"{', ...' if len(newer) > 1 else ''}; --drop-snapshots to)")
+        return why_not(
+            f"a rollback to @empty would destroy {len(newer)} newer snapshot"
+            f"{'s' if len(newer) > 1 else ''} ({newer[-1].split('@', 1)[1]}"
+            f"{', ...' if len(newer) > 1 else ''}; --drop-snapshots to)"
+        )
     r = subprocess.run(["zfs", "rollback", *(["-r"] if newer else []), empty], capture_output=True, text=True)
     if r.returncode != 0:
         return why_not(f"zfs rollback: {r.stderr.strip()}")
@@ -362,13 +378,15 @@ def rolled_back(given: str, path: str, dataset: str, drop: bool) -> bool:
 
 def main() -> int:
     global dev, counts, where, slot, log
-    ap = argparse.ArgumentParser(description="rm -rf, but faster: many at once",
-                                 argument_default=argparse.SUPPRESS)
+    ap = argparse.ArgumentParser(description="rm -rf, but faster: many at once", argument_default=argparse.SUPPRESS)
     ap.add_argument("dir", nargs="*", metavar="DIR")
     ap.add_argument("-j", "--jobs", type=int, metavar="N", help="processes at once (0: one to each core)")
     ap.add_argument("-v", "--verbose", action="store_true", help="what it's doing, as top shows it")
-    ap.add_argument("--drop-snapshots", action="store_true",
-                    help="roll a ZFS file system back to @empty even if that destroys newer snapshots")
+    ap.add_argument(
+        "--drop-snapshots",
+        action="store_true",
+        help="roll a ZFS file system back to @empty even if that destroys newer snapshots",
+    )
     # (its settings: schema/formats.scala's Mrmdir)
     a = mconfig.load(ap, "mrmdir", mformats.Mrmdir.from_json, required=("dir",))
     if a.jobs < 0:
@@ -401,8 +419,10 @@ def main() -> int:
             if remove(path, jobs, keep=True):
                 status = 1
             if a.verbose:
-                print(f"mrmdir: {given}: emptied in {time.monotonic() - start:.1f}s (rolled back to "
-                      f"{dataset}@empty; ZFS frees the space in the background)")
+                print(
+                    f"mrmdir: {given}: emptied in {time.monotonic() - start:.1f}s (rolled back to "
+                    f"{dataset}@empty; ZFS frees the space in the background)"
+                )
             continue
         if not a.verbose:
             if remove(path, jobs, keep=keep):

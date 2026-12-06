@@ -37,6 +37,7 @@
 //   no-cutoff    every production raises the version
 //   (and a tree's own: Tree.bugs)
 
+import scala.annotation.unused
 import scala.language.implicitConversions
 
 type Content = Set[(String, BigInt)]
@@ -61,7 +62,7 @@ trait Tree:
   // (for --bug declared: what a Makefile would have said it reads)
   def declared(p: String, c: String => E[Content]): E[Set[String]] = deps(p, "", c)
   // (what a change of the source may make again; all, if it doesn't say)
-  def effects(source: String): Set[String] = products.toSet
+  def effects(@unused source: String): Set[String] = products.toSet
   def bugs: List[String] = Nil
   // (whether a source changes only once all that's needed is fresh: an
   // assumption, as a grading round ends before the next push, that keeps
@@ -69,8 +70,10 @@ trait Tree:
   def settled: Boolean = false
 
 class Tracking(t: Tree, bug: String) extends Model(t.name):
-  require((List("", "shallow", "declared", "no-cutoff") ++ t.bugs).contains(bug),
-    s"--bug $bug: not one of shallow, declared, no-cutoff${t.bugs.map(", " + _).mkString}")
+  require(
+    (List("", "shallow", "declared", "no-cutoff") ++ t.bugs).contains(bug),
+    s"--bug $bug: not one of shallow, declared, no-cutoff${t.bugs.map(", " + _).mkString}"
+  )
 
   val SOURCES = const("SOURCES", t.sources)
   val PRODUCTS = const("PRODUCTS", t.products.toSet)
@@ -108,26 +111,34 @@ class Tracking(t: Tree, bug: String) extends Model(t.name):
   val depsNow = define("depsNow", PRODUCTS.mapBy(p => deps(p, q => content(q))))
 
   // what each file's content would be, everything made again now
-  val truth = define("truth",
-    ORDER.foldl(SOURCES.mapBy(s => content(s))) { (m, p) => m.put(p, output(p, q => m(q))) })
+  val truth = define("truth", ORDER.foldl(SOURCES.mapBy(s => content(s))) { (m, p) => m.put(p, output(p, q => m(q))) })
 
   // whether each file is fresh
-  val fresh = define("fresh",
+  val fresh = define(
+    "fresh",
     ORDER.foldl(SOURCES.mapBy(_ => lit(true))) { (m, p) =>
       val read =
         if bug == "declared" then byName(p, n => t.declared(n, x => content(x)))
         else reads(p).keys
-      m.put(p, made.contains(p) && read.forall(q =>
-        when(reads(p).keys.contains(q))(
-          reads(p)(q) === version(q) && (if bug == "shallow" then lit(true) else m(q)),
-          false)))
-    })
+      m.put(
+        p,
+        made.contains(p) && read.forall(q =>
+          when(reads(p).keys.contains(q))(
+            reads(p)(q) === version(q) && (if bug == "shallow" then lit(true) else m(q)),
+            false
+          )
+        )
+      )
+    }
+  )
 
   // whether each product is needed: a root, or read by one that is
-  val needed = define("needed",
+  val needed = define(
+    "needed",
     DEMAND_ORDER.foldl(emptyMap[String, Boolean]) { (m, p) =>
       m.put(p, ROOTS.contains(p) || m.keys.exists(r => m(r) && depsNow(r).contains(p)))
-    })
+    }
+  )
 
   val change = action[String]("change", "src") { s =>
     val now = PRODUCTS.forall(p => needed(p) implies fresh(p))
@@ -137,7 +148,8 @@ class Tracking(t: Tree, bug: String) extends Model(t.name):
       wasted := false,
       lastChange := s,
       clean := now,
-      since := emptySet[String])
+      since := emptySet[String]
+    )
   }
 
   val produce = action[String]("produce", "p") { p =>
@@ -152,35 +164,41 @@ class Tracking(t: Tree, bug: String) extends Model(t.name):
       seen := seen.set(p, read.mapBy(q => content(q))),
       // (wasted: made before, and all it read then is as it was)
       wasted := made.contains(p) && seen(p).keys.forall(q => seen(p)(q) === content(q)),
-      since := since.union(setOf(p)))
+      since := since.union(setOf(p))
+    )
   }
 
-  init(all(true)(
-    version := SOURCES.union(PRODUCTS).mapBy(_ => 0),
-    content := SOURCES.union(PRODUCTS).mapBy(f =>
-      when(SOURCES.contains(f))(setOf(tup(f, 0)), emptySet[(String, BigInt)])),
-    reads := PRODUCTS.mapBy(_ => emptyMap[String, BigInt]),
-    made := emptySet[String],
-    seen := PRODUCTS.mapBy(_ => emptyMap[String, Content]),
-    wasted := false,
-    lastChange := "",
-    clean := true,
-    since := emptySet[String]))
+  init(
+    all(true)(
+      version := SOURCES.union(PRODUCTS).mapBy(_ => 0),
+      content := SOURCES
+        .union(PRODUCTS)
+        .mapBy(f => when(SOURCES.contains(f))(setOf(tup(f, 0)), emptySet[(String, BigInt)])),
+      reads := PRODUCTS.mapBy(_ => emptyMap[String, BigInt]),
+      made := emptySet[String],
+      seen := PRODUCTS.mapBy(_ => emptyMap[String, Content]),
+      wasted := false,
+      lastChange := "",
+      clean := true,
+      since := emptySet[String]
+    )
+  )
 
   // what may be produced now; and of it, the first in ORDER alone. (Which
   // goes first doesn't matter: a production reads only what's fresh, and
   // another's doesn't change that. So one order stands for them all, as a
   // partial-order reduction has it, and there are far fewer states to see.)
-  val ready = define("ready",
-    PRODUCTS.filter(p => needed(p) && !fresh(p) && depsNow(p).forall(q => fresh(q))))
-  val first = define("first",
-    ORDER.foldl(emptySet[String]) { (acc, p) => when(acc.size === 0 && ready.contains(p))(setOf(p), acc) })
+  val ready = define("ready", PRODUCTS.filter(p => needed(p) && !fresh(p) && depsNow(p).forall(q => fresh(q))))
+  val first = define(
+    "first",
+    ORDER.foldl(emptySet[String]) { (acc, p) => when(acc.size === 0 && ready.contains(p))(setOf(p), acc) }
+  )
 
-  step(anyOf(
-    choose(SOURCES)(change),
-    choose(first)(produce)))
+  step(anyOf(choose(SOURCES)(change), choose(first)(produce)))
 
   invariant("neverStale", PRODUCTS.forall(p => fresh(p) implies (content(p) === truth(p))))
   invariant("minimal", !wasted)
-  invariant("localEffects",
-    when(clean && (lastChange !== ""))(since.forall(p => EFFECTS(lastChange).contains(p)), true))
+  invariant(
+    "localEffects",
+    when(clean && (lastChange !== ""))(since.forall(p => EFFECTS(lastChange).contains(p)), true)
+  )

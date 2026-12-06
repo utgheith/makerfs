@@ -12,7 +12,7 @@ case class Store(
     // makerfs couldn't read; a minor's, one it could
     version: (Long, Long),
     // what a newer minor added: kept as it is when it's written again
-    rest: Rest,
+    rest: Rest
 ) derives Generator
 
 // makerfs's settings: every one, with its default (makerfs has none of its
@@ -41,7 +41,7 @@ case class Makerfs(
     // Refresh all of them (--refresh-all).
     `refresh-all`: Boolean = false,
     // Make every failure kept again when it's next asked for (--retry-failed).
-    `retry-failed`: Boolean = false,
+    `retry-failed`: Boolean = false
 ) derives Generator
 
 // mdeps's settings: every one, with its default (mdeps has none of its own).
@@ -59,7 +59,7 @@ case class Mdeps(
     // How many levels; -1: all (--depth).
     depth: Long = -1,
     // Every read, on a line of its own (--all).
-    all: Boolean = false,
+    all: Boolean = false
 ) derives Generator
 
 // mpod's settings: every one, with its default (mpod has none of its own).
@@ -102,7 +102,7 @@ case class Mpod(
     share: List[String] = Nil,
     // Directories first on PATH, for makerfs and all it runs: a toolchain of
     // the host's, shared with share (--path, again for each).
-    path: List[String] = Nil,
+    path: List[String] = Nil
 ) derives Generator
 
 // mrmdir's settings: every one, with its default (mrmdir has none of its
@@ -120,7 +120,7 @@ case class Mrmdir(
     // Roll a ZFS file system back to its @empty snapshot (to empty it in an
     // instant) even if that destroys snapshots newer than it, mpod's say
     // (--drop-snapshots).
-    `drop-snapshots`: Boolean = false,
+    `drop-snapshots`: Boolean = false
 ) derives Generator
 
 // msetup's settings: every one, with its default (msetup has none of its
@@ -142,7 +142,7 @@ case class Msetup(
     // Enable and start each account's makerfs (--start).
     start: Boolean = false,
     // Say what would be done, and do nothing (--dry-run).
-    `dry-run`: Boolean = false,
+    `dry-run`: Boolean = false
 ) derives Generator
 
 // mstat's settings: every one, with its default (mstat has none of its own).
@@ -163,7 +163,7 @@ case class Mstat(
     // Each line's time first (-t).
     t: Boolean = false,
     // Not the first line, what it did since it was mounted (-y).
-    y: Boolean = false,
+    y: Boolean = false
 ) derives Generator
 
 // mstop's settings: every one, with its default (mstop has none of its own).
@@ -177,7 +177,7 @@ case class Mstop(
     // If it hasn't stopped after this many seconds, stop it at once (what's
     // still being made is killed, to be made at the next run); 0: wait
     // (--timeout).
-    timeout: Double = 0,
+    timeout: Double = 0
 ) derives Generator
 
 // mtop's settings: every one, with its default (mtop has none of its own).
@@ -191,7 +191,7 @@ case class Mtop(
     // Print it once, no screen redrawn (--once).
     once: Boolean = false,
     // How often to redraw, in seconds (-n).
-    n: Double = 1,
+    n: Double = 1
 ) derives Generator
 
 // mtree's settings: every one, with its default (mtree has none of its own).
@@ -209,7 +209,7 @@ case class Mtree(
     // Directories only (-d).
     dirs: Boolean = false,
     // Sizes, on disk (-s).
-    sizes: Boolean = false,
+    sizes: Boolean = false
 ) derives Generator
 
 // mzfs's settings: every one, with its default (mzfs has none of its own).
@@ -225,11 +225,12 @@ case class Mzfs(
     mountpoint: String = "",
     // Who owns it, and its snapshots; "": the user logged in, the one who ran
     // sudo if it's run by sudo (OWNER).
-    owner: String = "",
+    owner: String = ""
 ) derives Generator
 
 @main def formats(out: String*): Unit =
-  generate(out,
+  generate(
+    out,
     formats = List(summon[Generator[Store]]),
     // (each program's settings, with their defaults: NAME.toml, and
     // local.toml's [NAME])
@@ -243,4 +244,6 @@ case class Mzfs(
       Tool("mstop", Mstop()),
       Tool("mtop", Mtop()),
       Tool("mtree", Mtree()),
-      Tool("mzfs", Mzfs())))
+      Tool("mzfs", Mzfs())
+    )
+  )

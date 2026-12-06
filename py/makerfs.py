@@ -71,15 +71,44 @@ import traceback
 import types
 import typing
 import weakref
-from collections.abc import AsyncIterator, Awaitable, Callable, Hashable, Iterator, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Hashable, Sequence
 from contextlib import asynccontextmanager, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
-from typing import IO, Literal, NoReturn, TypeAliasType, TypeIs, Union, get_args, get_origin, is_typeddict, overload
+from typing import (
+    IO,
+    Literal,
+    NoReturn,
+    TypeAliasType,
+    TypeIs,
+    Union,
+    get_args,
+    get_origin,
+    is_typeddict,
+    overload,
+)
 
-__all__ = ["Maker", "Directory", "entry", "Entry", "File", "Link", "Json", "checked", "Request", "MountPath", "Ran", "Names", "Failed", "fail", "note",
-           "blocking", "limit", "once"]
+__all__ = [
+    "Maker",
+    "Directory",
+    "entry",
+    "Entry",
+    "File",
+    "Link",
+    "Json",
+    "checked",
+    "Request",
+    "MountPath",
+    "Ran",
+    "Names",
+    "Failed",
+    "fail",
+    "note",
+    "blocking",
+    "limit",
+    "once",
+]
 
 
 class MountPath(PurePosixPath):
@@ -87,6 +116,7 @@ class MountPath(PurePosixPath):
     (/ is the mount's root, not the machine's). Wherever a request takes a
     path, a MountPath is one from the root, and a plain one is relative to
     the request's directory."""
+
 
 # what list() and names() return: names, a line each (NAME/ a directory,
 # NAME@ a link). (An alias, as a maker's `list` method hides the type's
@@ -120,6 +150,7 @@ def note(line: str) -> None:
 @dataclass
 class Ran[T: (bytes, str)]:
     """what a program run said: bytes, or, run with text=True, str"""
+
     returncode: int
     stdout: T
     stderr: T
@@ -128,17 +159,18 @@ class Ran[T: (bytes, str)]:
 @dataclass
 class Request:
     """what a maker is asked, and what it reads, runs and says for it"""
+
     id: int
-    verb: str             # list, produce or names
-    name: str | None      # produce's
-    tx: int               # its transaction: whose reads are recorded
-    dir: str              # the directory it makes, from the mount's root
-    output: Path          # where what it makes goes
+    verb: str  # list, produce or names
+    name: str | None  # produce's
+    tx: int  # its transaction: whose reads are recorded
+    dir: str  # the directory it makes, from the mount's root
+    output: Path  # where what it makes goes
     mount: Path
     # by template variable: the instance's name (as programs run get it,
     # $course), and its directory
-    vars: dict[str, str] = field(default_factory=dict)
-    dirs: dict[str, MountPath] = field(default_factory=dict)
+    vars: dict[str, str] = field(default_factory=lambda: {})
+    dirs: dict[str, MountPath] = field(default_factory=lambda: {})
     # programs it's running, and turns it's waiting for (see _doing)
     _programs: int = 0
     _turns: int = 0
@@ -190,7 +222,7 @@ class Request:
         _send({"id": self.id, "programs": self._programs, "turns": self._turns})
 
     @contextmanager
-    def waiting(self) -> Iterator[None]:
+    def waiting(self) -> Generator[None]:
         """while it waits for its turn at something (a limit; hardware
         threads): blocked, not working, to whoever watches"""
         self._doing(turns=1)
@@ -200,7 +232,7 @@ class Request:
             self._doing(turns=-1)
 
     @asynccontextmanager
-    async def turn(self, limit: asyncio.Semaphore) -> AsyncIterator[None]:
+    async def turn(self, limit: asyncio.Semaphore) -> AsyncGenerator[None]:
         """a turn at `limit` (see limit), waited for if need be, and held
         until the end of the async with"""
         if limit.locked():
@@ -225,7 +257,7 @@ class Request:
         elif os.path.isabs(s):
             if not self._in_mount(s):
                 raise OSError(errnos.ENOENT, "not in the mount", s)
-            p = posixpath.normpath(s[len(str(self.mount)):].lstrip("/") or ".")
+            p = posixpath.normpath(s[len(str(self.mount)) :].lstrip("/") or ".")
         else:
             p = posixpath.normpath(posixpath.join(self.dir, s))
         if p == ".":
@@ -307,24 +339,57 @@ class Request:
     # --- running programs ---
 
     @overload
-    async def run(self, args: Sequence[str | os.PathLike[str]], *, cwd: PathLike = ".", check: bool = True,
-                  input: bytes | None = None, text: Literal[False] = False, env: dict[str, str] | None = None,
-                  stdout: Dest = asyncio.subprocess.PIPE, stderr: Dest = asyncio.subprocess.PIPE,
-                  outside: bool = False, limit: asyncio.Semaphore | None = None, keep: int | None = None,
-                  say: bool = False) -> Ran[bytes]: ...
+    async def run(
+        self,
+        args: Sequence[str | os.PathLike[str]],
+        *,
+        cwd: PathLike = ".",
+        check: bool = True,
+        input: bytes | None = None,
+        text: Literal[False] = False,
+        env: dict[str, str] | None = None,
+        stdout: Dest = asyncio.subprocess.PIPE,
+        stderr: Dest = asyncio.subprocess.PIPE,
+        outside: bool = False,
+        limit: asyncio.Semaphore | None = None,
+        keep: int | None = None,
+        say: bool = False,
+    ) -> Ran[bytes]: ...
 
     @overload
-    async def run(self, args: Sequence[str | os.PathLike[str]], *, cwd: PathLike = ".", check: bool = True,
-                  input: bytes | None = None, text: Literal[True], env: dict[str, str] | None = None,
-                  stdout: Dest = asyncio.subprocess.PIPE, stderr: Dest = asyncio.subprocess.PIPE,
-                  outside: bool = False, limit: asyncio.Semaphore | None = None, keep: int | None = None,
-                  say: bool = False) -> Ran[str]: ...
+    async def run(
+        self,
+        args: Sequence[str | os.PathLike[str]],
+        *,
+        cwd: PathLike = ".",
+        check: bool = True,
+        input: bytes | None = None,
+        text: Literal[True],
+        env: dict[str, str] | None = None,
+        stdout: Dest = asyncio.subprocess.PIPE,
+        stderr: Dest = asyncio.subprocess.PIPE,
+        outside: bool = False,
+        limit: asyncio.Semaphore | None = None,
+        keep: int | None = None,
+        say: bool = False,
+    ) -> Ran[str]: ...
 
-    async def run(self, args: Sequence[str | os.PathLike[str]], *, cwd: PathLike = ".", check: bool = True,
-                  input: bytes | None = None, text: bool = False, env: dict[str, str] | None = None,
-                  stdout: Dest = asyncio.subprocess.PIPE, stderr: Dest = asyncio.subprocess.PIPE,
-                  outside: bool = False, limit: asyncio.Semaphore | None = None,
-                  keep: int | None = None, say: bool = False) -> Ran[bytes] | Ran[str]:
+    async def run(
+        self,
+        args: Sequence[str | os.PathLike[str]],
+        *,
+        cwd: PathLike = ".",
+        check: bool = True,
+        input: bytes | None = None,
+        text: bool = False,
+        env: dict[str, str] | None = None,
+        stdout: Dest = asyncio.subprocess.PIPE,
+        stderr: Dest = asyncio.subprocess.PIPE,
+        outside: bool = False,
+        limit: asyncio.Semaphore | None = None,
+        keep: int | None = None,
+        say: bool = False,
+    ) -> Ran[bytes] | Ran[str]:
         """runs `args` in `cwd` (from the request's directory; or, absolute, a
         directory outside the mount), and what it said. In a product, it
         runs in the store's copy (the product read, once); elsewhere in the
@@ -351,18 +416,30 @@ class Request:
             else:
                 p = self._rel(cwd)
                 where = str(self.mount / p) if outside else str(self.mount / ".tx" / str(self.tx) / p)
-        e = {**os.environ, **self.vars, "MAKERFS_OUT": str(self.output), "MAKERFS_TX": str(self.tx),
-             "MAKERFS_MOUNT": str(self.mount), **(env or {})}
+        e = {
+            **os.environ,
+            **self.vars,
+            "MAKERFS_OUT": str(self.output),
+            "MAKERFS_TX": str(self.tx),
+            "MAKERFS_MOUNT": str(self.mount),
+            **(env or {}),
+        }
         async with self.turn(limit) if limit else nullcontext():
             self._doing(programs=1)
             started = time.monotonic()
             if say:
-                self.say(f"$ {shlex.join(map(str, args))}" + ("" if where == str(self.scratch()) else f"  (in {where})"))
+                self.say(
+                    f"$ {shlex.join(map(str, args))}" + ("" if where == str(self.scratch()) else f"  (in {where})")
+                )
             try:
                 proc = await asyncio.create_subprocess_exec(
-                    *map(str, args), cwd=where, env=e,
+                    *map(str, args),
+                    cwd=where,
+                    env=e,
                     stdin=asyncio.subprocess.PIPE if input is not None else asyncio.subprocess.DEVNULL,
-                    stdout=stdout, stderr=stderr)
+                    stdout=stdout,
+                    stderr=stderr,
+                )
                 o: bytes | None
                 err: bytes | None
                 if keep is None:
@@ -386,6 +463,7 @@ class Request:
 async def _kept(proc: asyncio.subprocess.Process, input: bytes | None, keep: int) -> tuple[bytes | None, bytes | None]:
     """proc's stdout and stderr (those piped), but only the first `keep`
     bytes of each, once it's ended, given `input`"""
+
     async def feed() -> None:
         if proc.stdin is None:
             return
@@ -404,7 +482,7 @@ async def _kept(proc: asyncio.subprocess.Process, input: bytes | None, keep: int
         kept = bytearray()
         while chunk := await s.read(1 << 16):
             if len(kept) < keep:
-                kept += chunk[:keep - len(kept)]
+                kept += chunk[: keep - len(kept)]
         return bytes(kept)
 
     _, o, err = await asyncio.gather(feed(), first(proc.stdout), first(proc.stderr))
@@ -430,6 +508,7 @@ def limit(name: str, n: int) -> asyncio.Semaphore:
 
 
 # --- types, checked as the program runs -----------------------------------
+
 
 def _check(value: object, shape: object, where: str) -> None:
     """Fails unless `value` is `shape`: a class (exactly, for bool, int,
@@ -474,7 +553,6 @@ def _check(value: object, shape: object, where: str) -> None:
         else:
             hints = typing.get_type_hints(shape)
             required: object = getattr(shape, "__required_keys__", frozenset())
-            assert isinstance(required, frozenset)
             for k in sorted(required - value.keys()):
                 fail(f"{where} has no {k!r}")
             for k, v in value.items():
@@ -490,7 +568,9 @@ def _check(value: object, shape: object, where: str) -> None:
     else:
         fail(f"can't check {where} against {shape}")
     if not ok:
-        fail(f"{where} is {value!r}, not {shape.__name__ if isinstance(shape, type) else str(shape).replace('typing.', '')}")
+        fail(
+            f"{where} is {value!r}, not {shape.__name__ if isinstance(shape, type) else str(shape).replace('typing.', '')}"
+        )
 
 
 def _is[T](value: object, shape: type[T], where: str) -> TypeIs[T]:
@@ -518,6 +598,7 @@ def _field[T](msg: dict[str, Json], key: str, shape: type[T]) -> T:
 
 # --- makers ---------------------------------------------------------------
 
+
 def once[R](method: Callable[..., Awaitable[R]]) -> Callable[..., Awaitable[R]]:
     """An async method of a maker, run once per instance: later calls, with
     the same arguments, get the first call's result (or its exception), and
@@ -528,8 +609,7 @@ def once[R](method: Callable[..., Awaitable[R]]) -> Callable[..., Awaitable[R]]:
     can read nothing new. (Across requests, nothing is shared: each is a
     transaction of its own, and records its own reads.)"""
     # (by instance, its calls: by their arguments, the first's)
-    calls: weakref.WeakKeyDictionary[Maker, dict[tuple[Hashable, ...], asyncio.Future[R]]] = \
-        weakref.WeakKeyDictionary()
+    calls: weakref.WeakKeyDictionary[Maker, dict[tuple[Hashable, ...], asyncio.Future[R]]] = weakref.WeakKeyDictionary()
 
     @functools.wraps(method)
     async def first(self: "Maker", *args: Hashable) -> R:
@@ -537,6 +617,7 @@ def once[R](method: Callable[..., Awaitable[R]]) -> Callable[..., Awaitable[R]]:
         if args not in done:
             done[args] = asyncio.ensure_future(method(self, *args))
         return await done[args]
+
     return first
 
 
@@ -574,6 +655,7 @@ class Maker:
 
 
 # --- directories: a maker derived from its entries ----------------------
+
 
 class Link:
     """an entry that's a symbolic link: where it points"""
@@ -613,9 +695,11 @@ def entry(arg: _EntryMethod | str | None = None, /) -> object:
     """Marks a Directory's method as one of its entries: @entry, named as
     the method is; @entry("members.txt"), for a name Python's aren't. What
     it is comes from the type the method's declared to return."""
+
     def mark[F: _EntryMethod](method: F, name: str | None) -> F:
         setattr(method, _ENTRY, name or method.__name__)
         return method
+
     if callable(arg):
         return mark(arg, None)
     return lambda method: mark(method, arg)
@@ -691,8 +775,10 @@ class Directory(Maker):
             elif isinstance(t, type) and t in _KINDS:
                 kind = _KINDS[t]
             else:
-                fail(f"{where} returns {getattr(t, '__name__', t)}, which an entry can't be "
-                     f"(one of {', '.join(k.__name__ for k in _KINDS)}, or a Directory)")
+                fail(
+                    f"{where} returns {getattr(t, '__name__', t)}, which an entry can't be "
+                    f"(one of {', '.join(k.__name__ for k in _KINDS)}, or a Directory)"
+                )
             found[name] = _Entry(attr, t, kind)
         _entries[cls] = found
         return found
@@ -761,6 +847,7 @@ class Directory(Maker):
 class _Entry:
     """a Directory's entry: its method's name, its declared type, and what
     it is ("", a file; "@", a link; "/", a directory)"""
+
     attr: str
     type: type
     kind: str
@@ -804,8 +891,11 @@ def _maker(d: Path) -> type[Maker]:
     module = importlib.util.module_from_spec(spec)
     sys.modules[pkg] = module
     spec.loader.exec_module(module)
-    found = [c for c in vars(module).values()
-             if isinstance(c, type) and issubclass(c, Maker) and c is not Maker and c.__module__ == pkg]
+    found = [
+        c
+        for c in vars(module).values()
+        if isinstance(c, type) and issubclass(c, Maker) and c is not Maker and c.__module__ == pkg
+    ]
     # (a Directory another returns is part of it, not a maker; and each's
     # entries are found now, so a wrong one fails the maker)
     found = [c for c in found if not any(issubclass(o, Directory) and c in o.nested() for o in found)]
@@ -837,13 +927,20 @@ def _unwell(e: BaseException | None) -> bool:
 async def _answer(msg: dict[str, Json]) -> None:
     reply: dict[str, Json] = {"id": _field(msg, "id", int)}
     try:
-        r = Request(id=_field(msg, "id", int), verb=_field(msg, "verb", str),
-                    name=_field(msg, "name", str) if msg.get("name") is not None else None,
-                    tx=_field(msg, "tx", int), dir=_field(msg, "dir", str),
-                    output=Path(_field(msg, "out", str)), mount=Path(_field(msg, "mount", str)),
-                    vars=_field(msg, "vars", dict[str, str]) if msg.get("vars") else {},
-                    dirs={k: MountPath("/", d) for k, d in
-                          (_field(msg, "dirs", dict[str, str]) if msg.get("dirs") else {}).items()})
+        r = Request(
+            id=_field(msg, "id", int),
+            verb=_field(msg, "verb", str),
+            name=_field(msg, "name", str) if msg.get("name") is not None else None,
+            tx=_field(msg, "tx", int),
+            dir=_field(msg, "dir", str),
+            output=Path(_field(msg, "out", str)),
+            mount=Path(_field(msg, "mount", str)),
+            vars=_field(msg, "vars", dict[str, str]) if msg.get("vars") else {},
+            dirs={
+                k: MountPath("/", d)
+                for k, d in (_field(msg, "dirs", dict[str, str]) if msg.get("dirs") else {}).items()
+            },
+        )
     except Failed as e:
         reply["error"] = f"makerfs sent what isn't a request: {e}"
         _send(reply)
@@ -851,8 +948,11 @@ async def _answer(msg: dict[str, Json]) -> None:
     try:
         cls = _maker(Path(_field(msg, "maker", str)))
         if r.verb == "version":
-            v = cls.version()
-            if v is not None and (isinstance(v, bool) or not isinstance(v, int)):
+            # (the maker's: what it's declared to return, int | None, isn't
+            # what Python checks, so it's checked here; exactly an int, as a
+            # bool is one, to Python)
+            v: object = cls.version()
+            if v is not None and type(v) is not int:
                 fail(f"{cls.__name__}.version() is {v!r}, not a whole number (or None)")
             reply["listed"] = [] if v is None else [str(v)]
             reply["ok"] = True

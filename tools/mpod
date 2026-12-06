@@ -102,7 +102,7 @@ import signal
 import subprocess
 import sys
 import time
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import IO
 
@@ -156,13 +156,17 @@ def snapshot(workspace: Path, keep: int, keep_days: int) -> None:
     (DESIGN.md, "The store as files, history as snapshots"). Before the
     container starts: no makerfs is writing it then, so the snapshot is
     the store as the last run left it. Then prunes (see prune)."""
-    r = subprocess.run(["findmnt", "-n", "-o", "SOURCE,FSTYPE", "-T", str(workspace)],
-                       text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    r = subprocess.run(
+        ["findmnt", "-n", "-o", "SOURCE,FSTYPE", "-T", str(workspace)],
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    )
     found = r.stdout.split()
     if r.returncode != 0 or len(found) != 2 or found[1] != "zfs":
         return
     dataset = found[0]
-    name = f"{dataset}@{datetime.now(timezone.utc):%Y-%m-%dT%H:%M:%SZ}"
+    name = f"{dataset}@{datetime.now(UTC):%Y-%m-%dT%H:%M:%SZ}"
     r = subprocess.run(["zfs", "snapshot", name], text=True, stderr=subprocess.PIPE)
     if r.returncode == 0:
         say(f"snapshot {name}")
@@ -186,7 +190,7 @@ def kept(names: list[str], keep: int, keep_days: int, today: date) -> set[str]:
             newest[m[1]] = n
     since = (today - timedelta(days=keep_days - 1)).isoformat()
     # (the newest, the one just taken, whatever the numbers)
-    return set(names[-max(keep, 1):]) | {n for d, n in newest.items() if keep_days > 0 and d >= since}
+    return set(names[-max(keep, 1) :]) | {n for d, n in newest.items() if keep_days > 0 and d >= since}
 
 
 def prune(dataset: str, keep: int, keep_days: int) -> None:
@@ -194,13 +198,14 @@ def prune(dataset: str, keep: int, keep_days: int) -> None:
     one taken by hand is left alone) but those kept (see kept). For
     failure recovery and what's deleted by accident: the recent ones, and
     a week's days, should a mistake be noticed late"""
-    r = subprocess.run(["zfs", "list", "-H", "-t", "snapshot", "-d", "1", "-o", "name", dataset],
-                       text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    r = subprocess.run(
+        ["zfs", "list", "-H", "-t", "snapshot", "-d", "1", "-o", "name", dataset], text=True, capture_output=True
+    )
     if r.returncode != 0:
         say(f"couldn't list {dataset}'s snapshots: {r.stderr.strip()}")
         return
     mine = sorted(n for n in r.stdout.split("\n") if n.startswith(dataset + "@") and STAMP.search(n))
-    keeping = kept(mine, keep, keep_days, datetime.now(timezone.utc).date())
+    keeping = kept(mine, keep, keep_days, datetime.now(UTC).date())
     gone = [n for n in mine if n not in keeping]
     failed = []
     for n in gone:
@@ -208,8 +213,10 @@ def prune(dataset: str, keep: int, keep_days: int) -> None:
         if d.returncode != 0:
             failed.append(f"{n}: {d.stderr.strip()}")
     if gone:
-        say(f"  destroyed {len(gone) - len(failed)} older snapshots, kept {len(keeping)}"
-            f" (--keep {keep}, --keep-days {keep_days})")
+        say(
+            f"  destroyed {len(gone) - len(failed)} older snapshots, kept {len(keeping)}"
+            f" (--keep {keep}, --keep-days {keep_days})"
+        )
     for f in failed:
         say(f"  couldn't destroy {f}")
 
@@ -220,6 +227,7 @@ class Stop:
     once; more are only said. Only the first interrupts what mpod's doing
     (a KeyboardInterrupt): from then on it's stopping, and what it does to
     stop isn't cut short, the container's removal least of all."""
+
     stopping = False
     at_once = False
     # (when shutting down began, and how each step went, for its last line)
@@ -256,8 +264,13 @@ class Stop:
 def podman(*args: str, check: bool = True, quiet: bool = False) -> subprocess.CompletedProcess[str]:
     # (in a session of its own, as every podman mpod runs: a ^C where mpod
     # runs is mpod's alone; see Stop)
-    r = subprocess.run(["podman", *args], text=True, stdout=subprocess.PIPE,
-                       stderr=subprocess.PIPE if quiet else None, start_new_session=True)
+    r = subprocess.run(
+        ["podman", *args],
+        text=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE if quiet else None,
+        start_new_session=True,
+    )
     if check and r.returncode != 0:
         raise SystemExit(f"mpod: podman {args[0]} failed (exit {r.returncode})")
     return r
@@ -279,8 +292,12 @@ def image(dockerfile: Path) -> str:
     tag = "mpod-" + hashlib.sha256(str(dockerfile).encode()).hexdigest()[:12]
     was = podman("image", "inspect", "--format", "{{.Id}}", tag, check=False, quiet=True).stdout.strip()
     say(f"making the image ({tag}) from {dockerfile}")
-    r = subprocess.run(["podman", "build", "-q", "-t", tag, "-f", str(dockerfile), str(dockerfile.parent)],
-                       text=True, stdout=subprocess.PIPE, start_new_session=True)
+    r = subprocess.run(
+        ["podman", "build", "-q", "-t", tag, "-f", str(dockerfile), str(dockerfile.parent)],
+        text=True,
+        stdout=subprocess.PIPE,
+        start_new_session=True,
+    )
     if r.returncode != 0:
         raise SystemExit(f"mpod: the image couldn't be made (podman build: exit {r.returncode})")
     now = r.stdout.strip().splitlines()[-1] if r.stdout.strip() else ""
@@ -312,8 +329,7 @@ def pulled(name: str, again: bool) -> str:
         say(f"the image {name}: as it was")
         return name
     say(f"pulling the image {name}")
-    r = subprocess.run(["podman", "pull", "-q", name], text=True, stdout=subprocess.DEVNULL,
-                       start_new_session=True)
+    r = subprocess.run(["podman", "pull", "-q", name], text=True, stdout=subprocess.DEVNULL, start_new_session=True)
     if r.returncode != 0:
         raise SystemExit(f"mpod: the image {name} couldn't be pulled (podman pull: exit {r.returncode})")
     return name
@@ -326,8 +342,15 @@ class Container:
     def exec(self, *args: str, check: bool = True, quiet: bool = False) -> subprocess.CompletedProcess[str]:
         return podman("exec", self.name, *args, check=check, quiet=quiet)
 
-    def started(self, what: str, args: list[str], env: dict[str, str], cwd: str, tty: bool = False,
-                out: IO[str] | int | None = None) -> "subprocess.Popen[str]":
+    def started(
+        self,
+        what: str,
+        args: list[str],
+        env: dict[str, str],
+        cwd: str,
+        tty: bool = False,
+        out: IO[str] | int | None = None,
+    ) -> "subprocess.Popen[str]":
         """`args` run in the container, as a process group of its own whose
         leader's pid is in PIDS/what (to stop it by: see stop)"""
         envs = [a for k, v in env.items() for a in ("-e", f"{k}={v}")]
@@ -337,18 +360,40 @@ class Container:
         # would end setsid, and podman exec with it, and what it wrote
         # after, its terminal given back, would go nowhere)
         lead = [] if tty else ["setsid", "-w"]
-        return subprocess.Popen(["podman", "exec", "-i", *(["-t"] if tty else []), *envs, self.name,
-                                 *lead, "sh", "-c", script, what, *args],
-                                stdin=None if tty else subprocess.DEVNULL, stdout=out, stderr=out, text=True,
-                                # (^C is mpod's alone: see Stop. mtop, on the
-                                # terminal, gets it as a key, the terminal
-                                # being raw while it's there)
-                                start_new_session=True)
+        return subprocess.Popen(
+            [
+                "podman",
+                "exec",
+                "-i",
+                *(["-t"] if tty else []),
+                *envs,
+                self.name,
+                *lead,
+                "sh",
+                "-c",
+                script,
+                what,
+                *args,
+            ],
+            stdin=None if tty else subprocess.DEVNULL,
+            stdout=out,
+            stderr=out,
+            text=True,
+            # (^C is mpod's alone: see Stop. mtop, on the
+            # terminal, gets it as a key, the terminal
+            # being raw while it's there)
+            start_new_session=True,
+        )
 
     def stop(self, what: str, sig: str = "TERM") -> None:
         """the process group of `what` sent SIG"""
-        self.exec("sh", "-c", f"[ -s {PIDS}/{what} ] && kill -{sig} -$(cat {PIDS}/{what}) 2> /dev/null",
-                  check=False, quiet=True)
+        self.exec(
+            "sh",
+            "-c",
+            f"[ -s {PIDS}/{what} ] && kill -{sig} -$(cat {PIDS}/{what}) 2> /dev/null",
+            check=False,
+            quiet=True,
+        )
 
     def remove(self) -> None:
         podman("rm", "-f", "-t", "10", self.name, check=False, quiet=True)
@@ -360,8 +405,9 @@ PLACED = ["dockerfile", "script", "args"]
 
 def parser() -> argparse.ArgumentParser:
     """mpod's options, each only where given (mpod.toml has the rest)"""
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
-                                 argument_default=argparse.SUPPRESS)
+    ap = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter, argument_default=argparse.SUPPRESS
+    )
     ap.add_argument("--workspace")
     ap.add_argument("--memory")
     ap.add_argument("--timeout", type=float)
@@ -389,7 +435,7 @@ def arguments() -> argparse.Namespace:
         # (a DOCKERFILE only without an image)
         keys = (["dockerfile"] if not s["image"] else []) + ["script"]
         s.update(dict(zip(keys, given)))
-        s["args"] = given[len(keys):]
+        s["args"] = given[len(keys) :]
     # (its settings: schema/formats.scala's Mpod)
     try:
         m = mformats.Mpod.from_json(s, "mpod")
@@ -400,10 +446,19 @@ def arguments() -> argparse.Namespace:
     if not m.script:
         ap.error("SCRIPT is required")
     return argparse.Namespace(
-        workspace=Path(m.workspace), memory=m.memory or None, timeout=m.timeout or None,
-        share=m.share, path=[Path(p) for p in m.path], image=m.image or None, pull=m.pull,
-        keep=m.keep, keep_days=m.keep_days,
-        first=None if m.image else Path(m.dockerfile), script=Path(m.script), args=m.args)
+        workspace=Path(m.workspace),
+        memory=m.memory or None,
+        timeout=m.timeout or None,
+        share=m.share,
+        path=[Path(p) for p in m.path],
+        image=m.image or None,
+        pull=m.pull,
+        keep=m.keep,
+        keep_days=m.keep_days,
+        first=None if m.image else Path(m.dockerfile),
+        script=Path(m.script),
+        args=m.args,
+    )
 
 
 def main() -> int:
@@ -414,8 +469,10 @@ def main() -> int:
 
     dockerfile = a.first.resolve() if a.first else None
     script = a.script.resolve()
-    for p, what in (((dockerfile, "DOCKERFILE"),) if dockerfile else ()) + \
-            ((script, "SCRIPT"), (MAKERFS, "makerfs (cargo build --release)")):
+    for p, what in (((dockerfile, "DOCKERFILE"),) if dockerfile else ()) + (
+        (script, "SCRIPT"),
+        (MAKERFS, "makerfs (cargo build --release)"),
+    ):
         if not p.is_file():
             say(f"{p}: no {what} there")
             return 2
@@ -424,8 +481,10 @@ def main() -> int:
     # (the tree, put there by hand: itself, or a link to it)
     tree = (workspace / "tree").resolve()
     if not tree.is_dir():
-        say(f"{workspace / 'tree'}: no tree there: put it there, or a link to it "
-            f"(ln -s ~/src/grader/template {workspace / 'tree'})")
+        say(
+            f"{workspace / 'tree'}: no tree there: put it there, or a link to it "
+            f"(ln -s ~/src/grader/template {workspace / 'tree'})"
+        )
         return 2
     mount = workspace / "mount"
     if under(workspace, tree):
@@ -487,7 +546,8 @@ def main() -> int:
     paths: list[tuple[Path, Path]] = []
     for d in (Path(os.path.abspath(x.expanduser())) for x in a.path):
         from_host: Path | None = next((d for v in volumes if under(d, v)), None) or next(
-            (h / d.relative_to(i) for h, i in shares if under(d, i)), None)
+            (h / d.relative_to(i) for h, i in shares if under(d, i)), None
+        )
         if from_host is None:
             say(f"--path {d}: not in the container (--share it, or what it's in)")
             return 2
@@ -500,19 +560,42 @@ def main() -> int:
         last = (workspace / "mpod-toolchain").read_text()
     except OSError:
         last = ""
-    args = ["run", "-d", "--init", "--name", name, "--label", f"mpod.workspace={workspace}",
-            "--hostname", name,
-            # FUSE: the device, and the right to mount it (in the container's
-            # own user namespace: no more than you have)
-            "--device", "/dev/fuse", "--cap-add", "SYS_ADMIN", "--security-opt", "apparmor=unconfined",
-            "--security-opt", "label=disable",
-            "--memory", memory, "--memory-swap", memory,
-            # (the time zone as a file of its own: the image's /etc/localtime
-            # may be a link)
-            "-v", f"{time_zone()}:/run/host-localtime:ro", "-e", "TZ=:/run/host-localtime",
-            "--tmpfs", PIDS,
-            # (ssh goes by /etc/passwd, so ~/.ssh is root's as well)
-            "-e", f"HOME={Path.home()}"]
+    args = [
+        "run",
+        "-d",
+        "--init",
+        "--name",
+        name,
+        "--label",
+        f"mpod.workspace={workspace}",
+        "--hostname",
+        name,
+        # FUSE: the device, and the right to mount it (in the container's
+        # own user namespace: no more than you have)
+        "--device",
+        "/dev/fuse",
+        "--cap-add",
+        "SYS_ADMIN",
+        "--security-opt",
+        "apparmor=unconfined",
+        "--security-opt",
+        "label=disable",
+        "--memory",
+        memory,
+        "--memory-swap",
+        memory,
+        # (the time zone as a file of its own: the image's /etc/localtime
+        # may be a link)
+        "-v",
+        f"{time_zone()}:/run/host-localtime:ro",
+        "-e",
+        "TZ=:/run/host-localtime",
+        "--tmpfs",
+        PIDS,
+        # (ssh goes by /etc/passwd, so ~/.ssh is root's as well)
+        "-e",
+        f"HOME={Path.home()}",
+    ]
     # (the workspace, NAME.workspace, for each program with one: for all
     # that runs here, a podman exec by hand too; see mconfig.py)
     for n, cls in mformats.TOOLS.items():
@@ -550,8 +633,18 @@ def main() -> int:
     return status
 
 
-def serve(c: Container, a: argparse.Namespace, tree: Path, workspace: Path, mount: Path, run: Path,
-          log: Path, paths: list[tuple[Path, Path]], toolchain: str, last: str) -> int:
+def serve(
+    c: Container,
+    a: argparse.Namespace,
+    tree: Path,
+    workspace: Path,
+    mount: Path,
+    run: Path,
+    log: Path,
+    paths: list[tuple[Path, Path]],
+    toolchain: str,
+    last: str,
+) -> int:
     """makerfs, started, and the script run in its mount; `toolchain`, what
     PATH finds now (see toolchain_of), `last`, at the workspace's last run"""
     # (the host's makerfs, here: its glibc may be newer than the image's.
@@ -559,8 +652,10 @@ def serve(c: Container, a: argparse.Namespace, tree: Path, workspace: Path, moun
     # the container's makerfs.workspace being set)
     r = c.exec(str(MAKERFS), "--help", check=False, quiet=True)
     if r.returncode != 2:
-        say(f"makerfs can't run in the image (exit {r.returncode}); the image's glibc may be older than "
-            f"the host's ({os.confstr('CS_GNU_LIBC_VERSION')}): make it FROM a newer system")
+        say(
+            f"makerfs can't run in the image (exit {r.returncode}); the image's glibc may be older than "
+            f"the host's ({os.confstr('CS_GNU_LIBC_VERSION')}): make it FROM a newer system"
+        )
         return 2
     say(f"starting makerfs: {tree} at {mount}, its log {workspace / 'log'}")
     # (PATH: the --path directories first, then the image's)
@@ -574,8 +669,9 @@ def serve(c: Container, a: argparse.Namespace, tree: Path, workspace: Path, moun
     env.update({k: v for k, v in os.environ.items() if k.startswith("makerfs.")})
     env["MAKERFS_TOOLCHAIN"] = hashlib.sha256(toolchain.encode()).hexdigest()[:16]
     # (where mpod's run, mounted for it: see main)
-    fs = c.started("makerfs", [str(MAKERFS), "--memory", "none", str(workspace)],
-                   env, str(Path.cwd()), out=subprocess.DEVNULL)
+    fs = c.started(
+        "makerfs", [str(MAKERFS), "--memory", "none", str(workspace)], env, str(Path.cwd()), out=subprocess.DEVNULL
+    )
     for _ in range(600):
         if c.exec("test", "-e", str(mount / ".status"), check=False, quiet=True).returncode == 0:
             break
@@ -590,8 +686,10 @@ def serve(c: Container, a: argparse.Namespace, tree: Path, workspace: Path, moun
         # (touched, as a person refreshes one: not makerfs --refresh, which
         # would be over the refresh makerfs's settings give; nothing's been asked of
         # it yet, so it's as at the start)
-        say("refreshing makerfs's clock toolchain: " +
-            ("the first run here" if not last else "what PATH finds may have changed (the image, or --path)"))
+        say(
+            "refreshing makerfs's clock toolchain: "
+            + ("the first run here" if not last else "what PATH finds may have changed (the image, or --path)")
+        )
         c.exec("touch", str(mount / ".clock" / "toolchain"))
     (workspace / "mpod-toolchain").write_text(toolchain)
 
@@ -612,8 +710,10 @@ def serve(c: Container, a: argparse.Namespace, tree: Path, workspace: Path, moun
         # to, rather than the tracebacks of all it made fail)
         first = failed_first(c, mount)
         if first:
-            say(f"  what failed first, what caused the most failures first ({run.name}'s own output, "
-                f"tracebacks too: {log}):")
+            say(
+                f"  what failed first, what caused the most failures first ({run.name}'s own output, "
+                f"tracebacks too: {log}):"
+            )
             for line in first:
                 say(f"    {line}")
     stop_makerfs(c, a, fs, mount)
@@ -652,7 +752,7 @@ def watch(c: Container, job: "subprocess.Popen[str]", mount: Path, name: str) ->
     """mtop, until `job` (the script, `name`) ends; True if it was stopped
     first (^C)"""
     tty = sys.stdin.isatty() and sys.stdout.isatty()
-    top: "subprocess.Popen[str] | None" = None
+    top: subprocess.Popen[str] | None = None
     try:
         if tty:
             # (mtop on the terminal; ^C there ends it, as it ends mtop)
@@ -670,8 +770,10 @@ def watch(c: Container, job: "subprocess.Popen[str]", mount: Path, name: str) ->
             last = 0.0
             while job.poll() is None:
                 if time.monotonic() - last >= 60:
-                    subprocess.run(["podman", "exec", c.name, "python3", str(MTOP), "--once", str(mount.parent)],
-                                   start_new_session=True)
+                    subprocess.run(
+                        ["podman", "exec", c.name, "python3", str(MTOP), "--once", str(mount.parent)],
+                        start_new_session=True,
+                    )
                     last = time.monotonic()
                 time.sleep(0.5)
         return False
@@ -736,10 +838,13 @@ def stop_makerfs(c: Container, a: argparse.Namespace, fs: "subprocess.Popen[str]
     """makerfs stopped once what it's making is made (mstop: it says how
     it goes, and what's left, if anything); at ^C, at once"""
     timeout = ["--timeout", f"{a.timeout:g}"] if a.timeout is not None else []
-    say("  stopping makerfs once what's being made is made" +
-        (f" (or at once, after {a.timeout:g}s)" if a.timeout is not None else ""))
-    stop = subprocess.Popen(["podman", "exec", c.name, "python3", "-u", str(MSTOP), *timeout, str(mount.parent)],
-                            start_new_session=True)
+    say(
+        "  stopping makerfs once what's being made is made"
+        + (f" (or at once, after {a.timeout:g}s)" if a.timeout is not None else "")
+    )
+    stop = subprocess.Popen(
+        ["podman", "exec", c.name, "python3", "-u", str(MSTOP), *timeout, str(mount.parent)], start_new_session=True
+    )
     told = Stop.at_once
     if told:
         c.stop("makerfs")

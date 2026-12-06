@@ -143,13 +143,13 @@ def fit(head: str, said: str, parts: list[Part], width: int, color: bool) -> str
         short = shortened(parts, step)
         if len(head) + len(said) + sum(len(t) for t, _, _ in short) <= width:
             break
-    said_shown = said[:max(width - len(head), 0)]
+    said_shown = said[: max(width - len(head), 0)]
     # (the message in color, not the ": " after it)
     message = said_shown.removesuffix(": ")
-    out = [head[:width], f"{SAID}{message}{PLAIN}{said_shown[len(message):]}" if color and message else said_shown]
+    out = [head[:width], f"{SAID}{message}{PLAIN}{said_shown[len(message) :]}" if color and message else said_shown]
     left = width - len(head) - len(said_shown)
     for text, shown, _ in short:
-        text = text[:max(left, 0)]
+        text = text[: max(left, 0)]
         left -= len(text)
         out.append(f"{SHOWN}{text}{PLAIN}" if shown and color and text else text)
     return "".join(out)
@@ -196,20 +196,19 @@ def screen(mount: Path, width: int, height: int, color: bool, templates: Templat
         head = f"{duration(float(str(r['worked']))):>7} {r['tx']:>7} {r['waiters']:>7}  "
         # (a description: in place of what its maker said and its path, in
         # a color of its own, cut if need be)
-        if about := str(r.get("about") or "")[:max(width - len(head), 0)]:
+        if about := str(r.get("about") or "")[: max(width - len(head), 0)]:
             shown.append(head[:width] + (f"{ABOUT}{about}{PLAIN}" if color else about))
             continue
         said = f"{r['said']}: " if r["said"] else ""
         shown.append(fit(head, said, templates.parts(str(r["what"])), width, color))
     if len(lines) + len(shown) > height:
         more = len(lines) + len(shown) - height + 1
-        shown = shown[:max(height - len(lines) - 1, 0)] + [f"... and {more} more"[:width]]
+        shown = shown[: max(height - len(lines) - 1, 0)] + [f"... and {more} more"[:width]]
     return lines + shown
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="like top, but what makerfs is making",
-                                 argument_default=argparse.SUPPRESS)
+    ap = argparse.ArgumentParser(description="like top, but what makerfs is making", argument_default=argparse.SUPPRESS)
     ap.add_argument("workspace", nargs="?", help="(its mount, WORKSPACE/mount, is watched)")
     ap.add_argument("--once", action="store_true", help="print it once")
     ap.add_argument("-n", type=float, metavar="SECS", help="how often to redraw")

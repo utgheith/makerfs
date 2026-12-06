@@ -27,10 +27,25 @@ export MAKERFS_LOG="$work/log"
 ln -s "$ws/log" "$work/fs.err"
 
 failed=0
+# (a mount that didn't come up: every check after it would fail, for that
+# alone, so it's the one failure said, with why, from makerfs's logs, and
+# the tests stop)
+unmountable() { # the mount, makerfs's logs
+  local m=$1; shift
+  echo "FAIL makerfs didn't mount $m: stopping here"
+  local why
+  why=$(cat "$@" 2>/dev/null | grep -A1 "^makerfs: mounting .*failed\|^makerfs: .*mount failed" | tail -2)
+  [ -n "$why" ] || why=$(cat "$@" 2>/dev/null | tail -5)
+  # shellcheck disable=SC2001
+  echo "$why" | sed 's/^/     /'
+  kill -TERM "$fs" 2>/dev/null
+  exit 1
+}
 mounted() { # makerfs's flags
   "$here/target/debug/makerfs" "$@" "$ws" 2>> "$work/fs.err" &
   fs=$!
   for _ in $(seq 50); do mountpoint -q "$mnt" && break; sleep 0.1; done
+  mountpoint -q "$mnt" || unmountable "$mnt" "$work/fs.err"
   cd "$mnt" || exit 1
 }
 unmounted() {
@@ -1042,6 +1057,7 @@ in_workspace() { # where it runs, makerfs's flags and WORKSPACE
 }
 up() { # the mount
   for _ in $(seq 50); do mountpoint -q "$1" && break; sleep 0.1; done
+  mountpoint -q "$1" || unmountable "$1" "$work/fs.err" "$(dirname "$1")/log"
   cd "$1" || exit 1
 }
 mkdir -p "$wsd/given" && ln -s "$work/tree" "$wsd/given/tree"

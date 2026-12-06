@@ -87,24 +87,36 @@ def say(msg: str) -> None:
     print(f"msetup: {msg}", flush=True)
 
 
-def run(*args: str, user: str | None = None, cwd: Path | None = None, check: bool = True,
-        quiet: bool = False) -> subprocess.CompletedProcess[str]:
+def run(
+    *args: str, user: str | None = None, cwd: Path | None = None, check: bool = True, quiet: bool = False
+) -> subprocess.CompletedProcess[str]:
     """runs `args`, as `user` (with their home and PATH, ~/.cargo/bin in
     it) if given; with --dry-run, only says so"""
     argv = list(args)
     if user is not None:
         home = home_of(user)
         path = f"{home}/.cargo/bin:/usr/local/bin:/usr/bin:/bin"
-        argv = ["runuser", "-u", user, "--", "env", f"HOME={home}", f"USER={user}", f"PATH={path}",
-                f"GIT_SSH_COMMAND={GIT_SSH}", *argv]
+        argv = [
+            "runuser",
+            "-u",
+            user,
+            "--",
+            "env",
+            f"HOME={home}",
+            f"USER={user}",
+            f"PATH={path}",
+            f"GIT_SSH_COMMAND={GIT_SSH}",
+            *argv,
+        ]
     shown = " ".join(shlex.quote(a) for a in args) + (f"   (as {user})" if user else "")
     if dry:
         say(f"would run: {shown}")
         return subprocess.CompletedProcess(argv, 0, "", "")
     if not quiet:
         say(f"running: {shown}")
-    r = subprocess.run(argv, cwd=cwd, text=True, stdout=subprocess.PIPE if quiet else None,
-                       stderr=subprocess.PIPE if quiet else None)
+    r = subprocess.run(
+        argv, cwd=cwd, text=True, stdout=subprocess.PIPE if quiet else None, stderr=subprocess.PIPE if quiet else None
+    )
     if check and r.returncode != 0:
         say(f"failed (exit {r.returncode}): {shown}")
         if quiet and r.stderr:
@@ -174,8 +186,19 @@ def key(user: str, home: Path) -> str:
     have = next((p for p in (home / ".ssh" / "id_ed25519.pub", home / ".ssh" / "id_rsa.pub") if p.exists()), None)
     if have is None:
         run("mkdir", "-p", "-m", "700", str(home / ".ssh"), user=user)
-        run("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", f"{user}@{socket.gethostname()}", "-f", str(k),
-            user=user)
+        run(
+            "ssh-keygen",
+            "-q",
+            "-t",
+            "ed25519",
+            "-N",
+            "",
+            "-C",
+            f"{user}@{socket.gethostname()}",
+            "-f",
+            str(k),
+            user=user,
+        )
         have = k.with_suffix(".pub")
     return have.read_text().strip() if have.exists() else "(made with --dry-run: not yet)"
 
@@ -189,8 +212,10 @@ def makerfs(spec: str, base: str) -> None:
         run("install", "-d", "-o", "makerfs", "-g", "makerfs", "-m", "755", str(OPT))
     checkout = home / "makerfs"
     if not clone("makerfs", spec, checkout):
-        todo.append(f"makerfs can't read {repo(spec)[0]}: give it a key the server takes "
-                    f"({key('makerfs', home)}), or use an https URL")
+        todo.append(
+            f"makerfs can't read {repo(spec)[0]}: give it a key the server takes "
+            f"({key('makerfs', home)}), or use an https URL"
+        )
         return
     run("make", "-s", "install", f"PREFIX={OPT}", user="makerfs", cwd=checkout)
 
@@ -247,8 +272,10 @@ def mount_account(name: str, spec: str, base: str, start: bool) -> None:
     tree = home / Path(url.rstrip("/")).name.removesuffix(".git")
     public = key(name, home)
     if not clone(name, spec, tree):
-        todo.append(f"{name} can't read {url}: add its key to the server (as a deploy key, say), "
-                    f"and run msetup again:\n    {public}")
+        todo.append(
+            f"{name} can't read {url}: add its key to the server (as a deploy key, say), "
+            f"and run msetup again:\n    {public}"
+        )
         return
     # (the workspace's tree: a link to the checkout)
     link = workspace / "tree"
@@ -278,11 +305,15 @@ def mount_account(name: str, spec: str, base: str, start: bool) -> None:
             run("systemctl", "--user", "-M", f"{name}@", "enable", "makerfs")
     run("systemctl", "--user", "-M", f"{name}@", "daemon-reload")
     if probe("systemctl", "--user", "-M", f"{name}@", "is-active", "-q", "makerfs"):
-        say(f"{name}'s makerfs is running: restart it to run what's installed "
-            f"(systemctl --user -M {name}@ restart makerfs)")
+        say(
+            f"{name}'s makerfs is running: restart it to run what's installed "
+            f"(systemctl --user -M {name}@ restart makerfs)"
+        )
     elif not start:
-        todo.append(f"{name}'s makerfs isn't started: once its tree has what it needs (see below), "
-                    f"systemctl --user -M {name}@ enable --now makerfs")
+        todo.append(
+            f"{name}'s makerfs isn't started: once its tree has what it needs (see below), "
+            f"systemctl --user -M {name}@ enable --now makerfs"
+        )
     else:
         run("systemctl", "--user", "-M", f"{name}@", "enable", "--now", "makerfs")
         status = workspace / "mount" / ".status"
@@ -291,15 +322,19 @@ def mount_account(name: str, spec: str, base: str, start: bool) -> None:
                 break
             time.sleep(1)
         else:
-            todo.append(f"{name}'s makerfs started, but isn't mounted: "
-                        f"journalctl --user -M {name}@ -u makerfs")
+            todo.append(f"{name}'s makerfs started, but isn't mounted: journalctl --user -M {name}@ -u makerfs")
     if (tree / "(maker)").is_dir() and (tree / ".gitignore").exists():
         # (what its repository says it leaves out, as a grader's config.json)
-        ignored = [line for line in (tree / ".gitignore").read_text().splitlines()
-                   if line.startswith("/") and not (tree / line[1:]).exists()]
+        ignored = [
+            line
+            for line in (tree / ".gitignore").read_text().splitlines()
+            if line.startswith("/") and not (tree / line[1:]).exists()
+        ]
         for line in ignored:
-            todo.append(f"{name}'s tree has no {line[1:]} (its .gitignore leaves it out): "
-                        f"copy it in, if it needs it ({tree}{line})")
+            todo.append(
+                f"{name}'s tree has no {line[1:]} (its .gitignore leaves it out): "
+                f"copy it in, if it needs it ({tree}{line})"
+            )
 
 
 def umask() -> None:
@@ -309,22 +344,26 @@ def umask() -> None:
     defs = Path("/etc/login.defs")
     if not defs.exists():
         return
-    words = dict(line.split(None, 1) for line in defs.read_text().splitlines()
-                 if line.strip() and not line.startswith("#") and len(line.split(None, 1)) == 2)
+    words = dict(
+        line.split(None, 1)
+        for line in defs.read_text().splitlines()
+        if line.strip() and not line.startswith("#") and len(line.split(None, 1)) == 2
+    )
     mask = int(words.get("UMASK", "022").split()[0], 8)
     if not mask & 0o004:
-        todo.append(f"/etc/login.defs's UMASK ({mask:03o}) lets others read new files (a config.json's "
-                    f"secrets): set it to 007 or 077")
+        todo.append(
+            f"/etc/login.defs's UMASK ({mask:03o}) lets others read new files (a config.json's "
+            f"secrets): set it to 007 or 077"
+        )
 
 
 def main() -> int:
     global dry
-    ap = argparse.ArgumentParser(description="sets a machine up for makerfs",
-                                 argument_default=argparse.SUPPRESS)
+    ap = argparse.ArgumentParser(description="sets a machine up for makerfs", argument_default=argparse.SUPPRESS)
     ap.add_argument("--makerfs", metavar="REPO[#BRANCH]")
     ap.add_argument("--account", action="append", metavar="NAME=REPO[#BRANCH]")
     ap.add_argument("--pool")
-    ap.add_argument("--machine", help="(\"\": its short host name)")
+    ap.add_argument("--machine", help='("": its short host name)')
     ap.add_argument("--start", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
     # (its settings: schema/formats.scala's Msetup)
@@ -343,10 +382,12 @@ def main() -> int:
         accounts.append((name, r))
     spec = a.makerfs
     if not spec:
-        url = subprocess.run(["git", "-C", str(HERE), "remote", "get-url", "origin"], text=True,
-                             stdout=subprocess.PIPE).stdout.strip()
-        branch = subprocess.run(["git", "-C", str(HERE), "branch", "--show-current"], text=True,
-                                stdout=subprocess.PIPE).stdout.strip()
+        url = subprocess.run(
+            ["git", "-C", str(HERE), "remote", "get-url", "origin"], text=True, stdout=subprocess.PIPE
+        ).stdout.strip()
+        branch = subprocess.run(
+            ["git", "-C", str(HERE), "branch", "--show-current"], text=True, stdout=subprocess.PIPE
+        ).stdout.strip()
         if not url:
             say("no --makerfs, and this checkout has no origin")
             return 2

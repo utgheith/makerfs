@@ -22,6 +22,11 @@ BINARY := target/$(PROFILE)/makerfs
 # (the tools that stand alone: mpod runs a checkout's, so isn't here)
 TOOLS := tools/mstop tools/mtop tools/mstat tools/mdeps tools/mtree tools/mrmdir
 INSTALL ?= install
+# the Python: the makers' library, the tools (most with no .py, so named),
+# and the example's makers (see ruff.toml for what's left out)
+# the Scala: the formats' schema and generator, and the formal models
+SCALA := schema model
+PYTHON := py/makerfs.py tools/mconfig.py tools/mformats.py $(TOOLS) tools/mpod tools/msetup example
 
 .DEFAULT_GOAL := all
 .PHONY: all build test e2e verify schema model install uninstall lint format clean help
@@ -41,7 +46,7 @@ e2e: ## the end-to-end tests (tests/run.sh, on the debug build)
 verify: ## verify src/verified_core.rs with Verus (tools/verus-prove.sh; VERUS, its binary)
 	tools/verus-prove.sh
 
-schema: ## generate the formats' bindings, src/formats.rs and tools/mformats.py, from schema/formats.scala (scala-cli)
+schema: ## generate the formats' bindings, src/formats.rs and tools/mformats.py (formatted by ruff), from schema/formats.scala (scala-cli, ruff)
 	scala-cli run --server=false schema
 
 model: ## check the formal models (model/), and write them as Quint, model/TREE.qnt (scala-cli; quint, if it's there)
@@ -65,15 +70,20 @@ uninstall: ## remove what install put in PREFIX
 	rm -f $(addprefix $(DESTDIR)$(PREFIX)/bin/,makerfs makerfs.toml $(notdir $(TOOLS)) $(addsuffix .toml,$(notdir $(TOOLS))) mconfig.py mformats.py)
 	rm -f $(DESTDIR)$(PREFIX)/lib/systemd/user/makerfs.service $(DESTDIR)$(PREFIX)/share/makerfs/makerfs.env
 
-lint: ## clippy, and the Python's types (tools/typecheck.sh)
+lint: ## clippy; the Python: ruff's checks and format, and its types (tools/typecheck.sh); the Scala's format
 	cargo clippy $(CARGO_PROFILE) --all-targets
+	ruff check $(PYTHON)
+	ruff format --check $(PYTHON)
+	scala-cli fmt --check $(SCALA)
 	tools/typecheck.sh
 	@# (one at a time: mypy takes scripts with no .py as one module each)
 	@# (MYPYPATH: the tools import mconfig.py, from beside them)
-	for t in $(TOOLS) tools/mpod tools/msetup tools/mconfig.py tools/mformats.py; do MYPYPATH=tools mypy --strict $$t || exit 1; done
+	for t in $(TOOLS) tools/mpod tools/msetup tools/mconfig.py tools/mformats.py; do echo -n "$$t ... ";  MYPYPATH=tools mypy --strict $$t || exit 1; done
 
-format: ## format the Rust (cargo fmt)
+format: ## format the Rust (cargo fmt), the Python (ruff format) and the Scala (scala-cli fmt: scalafmt)
 	cargo fmt
+	ruff format $(PYTHON)
+	scala-cli fmt $(SCALA)
 
 clean: ## remove what's built (target/)
 	cargo clean
