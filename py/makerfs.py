@@ -81,6 +81,7 @@ from typing import (
     Literal,
     NoReturn,
     TypeAliasType,
+    TypeForm,
     TypeIs,
     Union,
     get_args,
@@ -307,10 +308,10 @@ class Request:
     @overload
     async def read_json(self, rel: PathLike, *, outside: bool = False) -> Json: ...
     @overload
-    async def read_json[T](self, rel: PathLike, shape: type[T], *, outside: bool = False) -> T: ...
-    async def read_json(self, rel: PathLike, shape: object = Json, *, outside: bool = False) -> object:
+    async def read_json[T](self, rel: PathLike, shape: TypeForm[T], *, outside: bool = False) -> T: ...
+    async def read_json(self, rel: PathLike, shape: TypeForm[object] = Json, *, outside: bool = False) -> object:
         """`rel`'s JSON: any (Json), or, given its `shape`, checked to be
-        that (a type: dict[str, int], a TypedDict, list[Course]...), so
+        that (a type: dict[str, int], a TypedDict, list[Course], int | None...), so
         what's wrong with it fails here, saying where:
         await req.read_json("aliases.json", dict[str, int])"""
         value: object = json.loads(await self.read_text(rel, outside))
@@ -510,88 +511,107 @@ def limit(name: str, n: int) -> asyncio.Semaphore:
 # --- types, checked as the program runs -----------------------------------
 
 
-def _check(value: object, shape: object, where: str) -> None:
-    """Fails unless `value` is `shape`: a class (exactly, for bool, int,
-    float and str, though an int is a float), None, a union, a Literal, a
-    list[X], a dict[str, X], a TypedDict, or an alias of one (Json)."""
-    if isinstance(shape, TypeAliasType):
+def _check[T](value: object, shape: TypeForm[T], where: str) -> TypeIs[T]:
+    """Whether `value` is `shape`: it is, or this fails, saying `where` it
+    is and what's wrong. `value` is anything (what's checked); `shape` a
+    type, as written: a class (exactly, for bool, int, float and str,
+    though an int is a float), None, a union, a Literal, a list[X], a
+    dict[str, X], a TypedDict, or an alias of one (Json)."""
+    _conforms(value, shape, where)
+    return True
+
+
+# (what isinstance says of JSON's containers, element types and all: it
+# can't name them, so a type checker has them unknown; as checked here,
+# each element is anything, until it's checked in turn)
+def _is_list(v: object) -> TypeIs[list[object]]:
+    return isinstance(v, list)
+
+
+def _is_dict(v: object) -> TypeIs[dict[object, object]]:
+    return isinstance(v, dict)
+
+
+def _is_frozenset(v: object) -> TypeIs[frozenset[object]]:
+    return isinstance(v, frozenset)
+
+
+def _conforms(value: object, form: object, where: str) -> None:
+    """_check's work: `form` is a type as Python has it, as it runs (a class,
+    None, typing's forms...), not as the type checker does (a TypeForm)"""
+    if isinstance(form, TypeAliasType):
         try:
-            return _check(value, shape.__value__, where)
+            return _conforms(value, form.__value__, where)
         except Failed:
-            fail(f"{where} is {value!r}, not {shape.__name__}")
-    origin, args = get_origin(shape), get_args(shape)
-    if shape is None or shape is types.NoneType:
+            fail(f"{where} is {value!r}, not {form.__name__}")
+    origin, args = get_origin(form), get_args(form)
+    if form is None or form is types.NoneType:
         ok = value is None
     elif origin in (Union, types.UnionType):
         for a in args:
             try:
-                _check(value, a, where)
-                return
+                return _conforms(value, a, where)
             except Failed:
                 pass
         ok = False
     elif origin is Literal:
         ok = any(type(value) is type(a) and value == a for a in args)
     elif origin is list:
-        if not isinstance(value, list):
+        if not _is_list(value):
             ok = False
         else:
             for i, v in enumerate(value):
-                _check(v, args[0], f"{where}[{i}]")
+                _conforms(v, args[0], f"{where}[{i}]")
             return
     elif origin is dict:
-        if not isinstance(value, dict):
+        if not _is_dict(value):
             ok = False
         else:
             for k, v in value.items():
-                _check(k, args[0], f"{where}, a key")
-                _check(v, args[1], f"{where}[{k!r}]")
+                _conforms(k, args[0], f"{where}, a key")
+                _conforms(v, args[1], f"{where}[{k!r}]")
             return
-    elif is_typeddict(shape) and isinstance(shape, type):
-        if not isinstance(value, dict):
+    elif is_typeddict(form) and isinstance(form, type):
+        if not _is_dict(value):
             ok = False
         else:
-            hints = typing.get_type_hints(shape)
-            required: object = getattr(shape, "__required_keys__", frozenset())
-            for k in sorted(required - value.keys()):
+            hints = typing.get_type_hints(form)
+            required: object = getattr(form, "__required_keys__", None)
+            if not _is_frozenset(required):
+                fail(f"can't check {where} against {form}: its required keys are {required!r}")
+            for k in sorted(str(k) for k in required if k not in value):
                 fail(f"{where} has no {k!r}")
             for k, v in value.items():
-                if k in hints:
-                    _check(v, hints[k], f"{where}[{k!r}]")
+                if isinstance(k, str) and k in hints:
+                    _conforms(v, hints[k], f"{where}[{k!r}]")
             return
-    elif shape is float:
+    elif form is float:
         ok = type(value) in (int, float)
-    elif shape in (bool, int, str):
-        ok = type(value) is shape
-    elif isinstance(shape, type):
-        ok = isinstance(value, shape)
+    elif form is bool or form is int or form is str:
+        ok = type(value) is form
+    elif isinstance(form, type):
+        ok = isinstance(value, form)
     else:
-        fail(f"can't check {where} against {shape}")
+        fail(f"can't check {where} against {form}")
     if not ok:
         fail(
-            f"{where} is {value!r}, not {shape.__name__ if isinstance(shape, type) else str(shape).replace('typing.', '')}"
+            f"{where} is {value!r}, not {form.__name__ if isinstance(form, type) else str(form).replace('typing.', '')}"
         )
 
 
-def _is[T](value: object, shape: type[T], where: str) -> TypeIs[T]:
-    """whether `value` is `shape`: it is, or this fails (see _check)"""
-    _check(value, shape, where)
-    return True
-
-
-def checked[T](value: object, shape: type[T], where: str = "a value") -> T:
+def checked[T](value: object, shape: TypeForm[T], where: str = "a value") -> T:
     """`value`, checked to be `shape` (as read_json checks a file: see
     _check), else a failure saying `where` it is and what's wrong:
     checked(config.get("milestones"), list[dict[str, Json]], "config.json's milestones")"""
-    if _is(value, shape, where):
+    if _check(value, shape, where):
         return value
     fail(f"{where} isn't {shape}")
 
 
-def _field[T](msg: dict[str, Json], key: str, shape: type[T]) -> T:
+def _field[T](msg: dict[str, Json], key: str, shape: TypeForm[T]) -> T:
     """`msg[key]`, checked to be `shape`"""
     value: object = msg.get(key)
-    if _is(value, shape, f"the message's {key!r}"):
+    if _check(value, shape, f"the message's {key!r}"):
         return value
     fail(f"the message's {key!r} isn't {shape}")
 
@@ -702,7 +722,12 @@ def entry(arg: _EntryMethod | str | None = None, /) -> object:
 
     if callable(arg):
         return mark(arg, None)
-    return lambda method: mark(method, arg)
+    name = arg
+
+    def named[F: _EntryMethod](method: F) -> F:
+        return mark(method, name)
+
+    return named
 
 
 class Directory(Maker):
@@ -864,7 +889,7 @@ _count = 0
 
 def _version(d: Path) -> tuple[tuple[str, int, int, int], ...]:
     """what the maker's code is now: its .py files, as stat has them"""
-    v = []
+    v: list[tuple[str, int, int, int]] = []
     for f in sorted(d.glob("*.py")):
         st = f.stat()
         v.append((f.name, st.st_mtime_ns, st.st_size, st.st_ino))
@@ -930,7 +955,7 @@ async def _answer(msg: dict[str, Json]) -> None:
         r = Request(
             id=_field(msg, "id", int),
             verb=_field(msg, "verb", str),
-            name=_field(msg, "name", str) if msg.get("name") is not None else None,
+            name=_field(msg, "name", str | None),
             tx=_field(msg, "tx", int),
             dir=_field(msg, "dir", str),
             output=Path(_field(msg, "out", str)),
@@ -1017,7 +1042,7 @@ async def _serve() -> None:
     tasks: set[asyncio.Task[None]] = set()
     while line := await reader.readline():
         msg: object = json.loads(line)
-        if not _is(msg, dict[str, Json], "a message from makerfs"):
+        if not _check(msg, dict[str, Json], "a message from makerfs"):
             continue
         if "reply" in msg:
             if f := _calls.pop(_field(msg, "reply", int), None):
