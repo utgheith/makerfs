@@ -78,7 +78,7 @@ from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import IO, Literal, NoReturn, TypeAliasType, TypeIs, Union, get_args, get_origin, is_typeddict, overload
 
-__all__ = ["Maker", "Directory", "entry", "Entry", "File", "Link", "Request", "MountPath", "Ran", "Names", "Failed", "fail", "note",
+__all__ = ["Maker", "Directory", "entry", "Entry", "File", "Link", "Json", "checked", "Request", "MountPath", "Ran", "Names", "Failed", "fail", "note",
            "blocking", "limit", "once"]
 
 
@@ -499,6 +499,15 @@ def _is[T](value: object, shape: type[T], where: str) -> TypeIs[T]:
     return True
 
 
+def checked[T](value: object, shape: type[T], where: str = "a value") -> T:
+    """`value`, checked to be `shape` (as read_json checks a file: see
+    _check), else a failure saying `where` it is and what's wrong:
+    checked(config.get("milestones"), list[dict[str, Json]], "config.json's milestones")"""
+    if _is(value, shape, where):
+        return value
+    fail(f"{where} isn't {shape}")
+
+
 def _field[T](msg: dict[str, Json], key: str, shape: type[T]) -> T:
     """`msg[key]`, checked to be `shape`"""
     value: object = msg.get(key)
@@ -629,8 +638,8 @@ class Directory(Maker):
         Path                a directory the method wrote at self.at(NAME),
                             the value that path
 
-    So list() is its entries' names (NAME@ for a link, NAME/ for a
-    directory), producing NAME calls its method and writes what it
+    So list() is its entries' names, in the order they're defined (NAME@
+    for a link, NAME/ for a directory), producing NAME calls its method and writes what it
     returns, and what's listed and what's made can't disagree. An entry
     with no declared type, or one not above, fails the maker when it's
     loaded; a value that isn't its declared type, when it's made.
@@ -657,7 +666,10 @@ class Directory(Maker):
         if cls in _entries:
             return _entries[cls]
         found: dict[str, _Entry] = {}
-        for attr in dir(cls):
+        # (in the order they're defined, a base class's first, as a
+        # dataclass's fields: the order they're listed in)
+        attrs = dict.fromkeys(a for c in reversed(cls.__mro__) for a in vars(c))
+        for attr in attrs:
             method: object = getattr(cls, attr, None)
             name: object = getattr(method, _ENTRY, None)
             if not isinstance(name, str) or not callable(method):
