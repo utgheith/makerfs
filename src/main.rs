@@ -9,8 +9,9 @@
 // next asked, and what read it: for what makerfs can't see was fixed) and
 // --memory SIZE: the most memory the makers, and all they run, may use
 // together (SIZE in bytes, or with K, M, G or T; none for no cap),
-// three quarters of the machine's unless it's given.
-// See DESIGN.md.
+// three quarters of the machine's unless it's given; and --python PYTHON:
+// the makers' Python (python3, on the PATH, unless it's given; a venv's
+// bin/python, say). See DESIGN.md.
 
 // eprintln!, but a line that can't be written (stderr's disk is full,
 // say) is dropped: eprintln! panics then, and a request that panics
@@ -177,7 +178,7 @@ fn detach(mount: &Path) {
 }
 
 // makerfs's options that take a value, and those that don't
-const VALUED: [&str; 2] = ["--refresh", "--memory"];
+const VALUED: [&str; 3] = ["--refresh", "--memory", "--python"];
 const FLAGS: [&str; 4] = ["--clean", "--prune", "--refresh-all", "--retry-failed"];
 // (what's given by place, as the settings name it)
 const PLACED: [&str; 1] = ["workspace"];
@@ -343,7 +344,7 @@ fn settings(line: Vec<String>) -> formats::Makerfs {
 
 fn usage() -> ! {
     say!(
-        "usage: makerfs [--clean] [--prune] [--refresh CLOCK]... [--refresh-all] [--retry-failed] [--memory SIZE|none] [WORKSPACE]"
+        "usage: makerfs [--clean] [--prune] [--refresh CLOCK]... [--refresh-all] [--retry-failed] [--memory SIZE|none] [--python PYTHON] [WORKSPACE]"
     );
     std::process::exit(2)
 }
@@ -399,6 +400,45 @@ fn bytes_text(b: u64) -> String {
         _ if b >= 1 << 30 => format!("{:.1}G", b as f64 / (1u64 << 30) as f64),
         _ if b >= 1 << 20 => format!("{:.1}M", b as f64 / (1u64 << 20) as f64),
         _ => format!("{b} bytes"),
+    }
+}
+
+// The makers' Python, as the python setting names it: a program on the
+// PATH, as it is (python3); a path, absolute, from where makerfs is run
+// (the makers' process runs elsewhere). Not resolved: a venv's bin/python
+// is a link to its interpreter, and is a venv only by its own path.
+fn makers_python(p: &str) -> PathBuf {
+    if p.is_empty() {
+        say!("makerfs: python: a program (python3), or a path to one");
+        std::process::exit(2)
+    }
+    if !p.contains('/') {
+        return PathBuf::from(p);
+    }
+    std::path::absolute(p).unwrap_or_else(|e| {
+        say!("makerfs: python {p}: {e}");
+        std::process::exit(2)
+    })
+}
+
+// what `python --version` says, or why it can't be run
+fn python_version(python: &Path) -> Result<String, String> {
+    let out = std::process::Command::new(python)
+        .arg("--version")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| e.to_string())?;
+    let said = String::from_utf8_lossy(if out.stdout.is_empty() {
+        &out.stderr
+    } else {
+        &out.stdout
+    })
+    .trim()
+    .to_string();
+    if out.status.success() {
+        Ok(said)
+    } else {
+        Err(format!("{} ({said})", out.status))
     }
 }
 
@@ -629,6 +669,7 @@ fn main() {
             std::process::exit(2)
         }))),
     };
+    let python = makers_python(&s.python);
     let w = s.workspace;
     if w.is_empty() {
         say!(
@@ -789,6 +830,17 @@ fn main() {
             Err(why) => say!("makerfs: can't cap the makers' memory, so it isn't: {why}"),
         },
     }
+    match python_version(&python) {
+        Ok(v) => say!("makerfs: the makers' Python: {} ({v})", python.display()),
+        Err(why) => {
+            say!(
+                "makerfs: the makers' Python, {}, doesn't run: {why} (see makerfs.toml, python)",
+                python.display()
+            );
+            std::process::exit(2)
+        }
+    }
+    fs.makers_python(python);
     fs.refresh(&refresh, refresh_all);
     if let Err(e) = fs.write_state(index) {
         say!("makerfs: the store's state: {e}");

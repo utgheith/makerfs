@@ -55,6 +55,10 @@ Nothing blocks the event loop: what takes a while and isn't a program
 (extracting a tar, copying a tree) goes to a thread, with blocking(...).
 """
 
+# (annotations aren't evaluated as it runs: they may name what the Python
+# that runs makers hasn't, TypeForm, TypeIs; see TYPE_CHECKING, below)
+from __future__ import annotations
+
 import asyncio
 import errno as errnos
 import functools
@@ -78,17 +82,22 @@ from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import (
     IO,
+    TYPE_CHECKING,
     Literal,
     NoReturn,
     TypeAliasType,
-    TypeForm,
-    TypeIs,
     Union,
     get_args,
     get_origin,
     is_typeddict,
     overload,
 )
+
+# Makers run on Python 3.12 and later (an image's, often older than the
+# type checkers'), which hasn't these: they're only the type checkers' (both
+# have typing_extensions' stubs), as annotations, never evaluated.
+if TYPE_CHECKING:
+    from typing_extensions import TypeForm, TypeIs  # pyright: ignore[reportMissingModuleSource]
 
 __all__ = [
     "Maker",
@@ -632,7 +641,7 @@ def once[R](method: Callable[..., Awaitable[R]]) -> Callable[..., Awaitable[R]]:
     calls: weakref.WeakKeyDictionary[Maker, dict[tuple[Hashable, ...], asyncio.Future[R]]] = weakref.WeakKeyDictionary()
 
     @functools.wraps(method)
-    async def first(self: "Maker", *args: Hashable) -> R:
+    async def first(self: Maker, *args: Hashable) -> R:
         done = calls.setdefault(self, {})
         if args not in done:
             done[args] = asyncio.ensure_future(method(self, *args))
@@ -767,7 +776,7 @@ class Directory(Maker):
     _at: Path | None = None
 
     @classmethod
-    def entries(cls) -> dict[str, "_Entry"]:
+    def entries(cls) -> dict[str, _Entry]:
         """its entries: by name, its method's name, its declared type, and
         what it is ("", a file; "@", a link; "/", a directory). (Found when
         first asked, not when the class is defined: an entry's type may be
@@ -816,7 +825,7 @@ class Directory(Maker):
                 setattr(self, k, v)
 
     @classmethod
-    def nested(cls) -> set[type["Directory"]]:
+    def nested(cls) -> set[type[Directory]]:
         """the Directories its entries are"""
         return {e.type for e in cls.entries().values() if issubclass(e.type, Directory)}
 

@@ -336,8 +336,11 @@ def pulled(name: str, again: bool) -> str:
 
 
 class Container:
-    def __init__(self, name: str) -> None:
+    def __init__(self, name: str, settings: dict[str, str]) -> None:
         self.name = name
+        # (the settings its environment gives, NAME.KEY=VALUE: what started
+        # gives again, see there)
+        self.settings = settings
 
     def exec(self, *args: str, check: bool = True, quiet: bool = False) -> subprocess.CompletedProcess[str]:
         return podman("exec", self.name, *args, check=check, quiet=quiet)
@@ -354,7 +357,11 @@ class Container:
         """`args` run in the container, as a process group of its own whose
         leader's pid is in PIDS/what (to stop it by: see stop)"""
         envs = [a for k, v in env.items() for a in ("-e", f"{k}={v}")]
-        script = f'echo $$ > {PIDS}/{what}; cd {shlex.quote(cwd)} && exec "$@"'
+        # (settings, NAME.KEY=VALUE, given again, by env: a name with a dot
+        # isn't a shell's, and sh, dash in Ubuntu's images, drops them from
+        # what it runs; the container's and these)
+        settings = {**self.settings, **{k: v for k, v in env.items() if "." in k}}
+        script = f'echo $$ > {PIDS}/{what}; cd {shlex.quote(cwd)} && exec env "$@"'
         # (on a terminal, podman's -t makes it a session of its own, the
         # terminal's: setsid would take it from the terminal, so a ^C there
         # would end setsid, and podman exec with it, and what it wrote
@@ -373,6 +380,7 @@ class Container:
                 "-c",
                 script,
                 what,
+                *(f"{k}={v}" for k, v in settings.items()),
                 *args,
             ],
             stdin=None if tty else subprocess.DEVNULL,
@@ -598,9 +606,13 @@ def main() -> int:
     ]
     # (the workspace, NAME.workspace, for each program with one: for all
     # that runs here, a podman exec by hand too; see mconfig.py)
-    for n, cls in mformats.TOOLS.items():
-        if "workspace" in {f.name for f in dataclasses.fields(cls)}:
-            args += ["-e", f"{n}.workspace={workspace}"]
+    settings = {
+        f"{n}.workspace": str(workspace)
+        for n, cls in mformats.TOOLS.items()
+        if "workspace" in {f.name for f in dataclasses.fields(cls)}
+    }
+    for k, v in settings.items():
+        args += ["-e", f"{k}={v}"]
     for v in volumes:
         args += ["-v", f"{v}:{v}"]
     for host, inside in shares:
@@ -616,7 +628,7 @@ def main() -> int:
     shown = f"{int(memory) / 2**30:.1f}G" if memory.isdigit() else memory
     say(f"starting the container {name} (at most {shown} of memory)")
     podman(*args, quiet=True)
-    c = Container(name)
+    c = Container(name, settings)
     status = 2
     try:
         status = serve(c, a, tree, workspace, mount, run, log, paths, toolchain, last)

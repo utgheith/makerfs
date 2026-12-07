@@ -47,6 +47,11 @@
           "type": "boolean",
           "description": "Make every failure kept again when it's next asked for (--retry-failed).",
           "default": false
+        },
+        "python": {
+          "type": "string",
+          "description": "The makers' Python: a program found on the PATH, or a path to one (a venv's bin/python, say), relative to where makerfs is run. It's run once at the start (--version), and makerfs stops if it can't be (--python).",
+          "default": "python3"
         }
       },
       "required": [],

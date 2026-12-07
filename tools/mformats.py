@@ -155,11 +155,18 @@ class Makerfs:
     """Refresh all of them (--refresh-all)."""
     retry_failed: bool
     """Make every failure kept again when it's next asked for (--retry-failed)."""
+    python: str
+    """
+    The makers' Python: a program found on the PATH, or a path to one (a
+    venv's bin/python, say), relative to where makerfs is run. It's run
+    once at the start (--version), and makerfs stops if it can't be
+    (--python).
+    """
 
     @staticmethod
     def from_json(v: Any, at: str = "Makerfs") -> Makerfs:
         o = _object(v, at)
-        _only(o, ("workspace", "memory", "clean", "prune", "refresh", "refresh-all", "retry-failed"), at)
+        _only(o, ("workspace", "memory", "clean", "prune", "refresh", "refresh-all", "retry-failed", "python"), at)
         return Makerfs(
             workspace=_str(_field(o, "workspace", at), f"{at}.workspace"),
             memory=_str(_field(o, "memory", at), f"{at}.memory"),
@@ -168,6 +175,7 @@ class Makerfs:
             refresh=_list(_str)(_field(o, "refresh", at), f"{at}.refresh"),
             refresh_all=_bool(_field(o, "refresh-all", at), f"{at}.refresh-all"),
             retry_failed=_bool(_field(o, "retry-failed", at), f"{at}.retry-failed"),
+            python=_str(_field(o, "python", at), f"{at}.python"),
         )
 
     def to_json(self) -> dict[str, Any]:
@@ -179,6 +187,7 @@ class Makerfs:
             "refresh": [x0 for x0 in self.refresh],
             "refresh-all": self.refresh_all,
             "retry-failed": self.retry_failed,
+            "python": self.python,
         }
 
 

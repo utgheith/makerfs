@@ -1321,7 +1321,7 @@ rm -rf "$rmd" "$fake" "$work/zfs.log"
 
 # settings: makerfs.toml beside it, under ./local.toml's [makerfs], under
 # the environment's makerfs.KEY, under the command line
-check "makerfs.toml is beside makerfs, with every setting" "clean memory prune refresh refresh-all retry-failed workspace" \
+check "makerfs.toml is beside makerfs, with every setting" "clean memory prune python refresh refresh-all retry-failed workspace" \
   "$(python3 -c 'import sys, tomllib; print(*sorted(tomllib.load(open(sys.argv[1], "rb"))), sep=" ")' "$here/target/debug/makerfs.toml")"
 printf '# that workspace, again\n[makerfs]\nworkspace = "."\nretry-failed = true  # a flag\n[mtree]\ndepth = 1  # (another program'\''s)\n' > "$old/local.toml"
 (cd "$old" && exec "$here/target/debug/makerfs" 2> /dev/null) & ofs=$!
@@ -1358,6 +1358,33 @@ check "    the command line's WORKSPACE PATH over both (its PATH, not local.toml
 check "    a value of another type, said" "mtree: error: \$mtree.depth: 'x' isn't a TOML value" \
   "$(cd "$old" && env mtree.depth=x "$here/tools/mtree" 2>&1 | tail -1)"
 rm -rf "$old"
+
+echo "# the makers' Python (python): a venv's, say"
+# (a python that says it was run, then runs python3)
+pyw="$work/pyw"
+mkdir -p "$pyw" "$work/tree/pyset/(maker)"
+printf '#!/bin/sh\necho "$*" >> "%s/used"\nexec python3 "$@"\n' "$pyw" > "$pyw/python"
+chmod +x "$pyw/python"
+cat > "$work/tree/pyset/(maker)/maker.py" <<'EOS'
+import makerfs
+from makerfs import entry
+
+
+class PySet(makerfs.Directory):
+    @entry
+    def x(self) -> str:
+        return "x\n"
+EOS
+# (given relative: from where makerfs is run, here)
+mounted --python "${pyw#"$here"/}/python"
+check "the makers run with the python setting's" "x yes" "$(cat pyset/x) $(grep -q 'makerfs.serve' "$pyw/used" && echo yes)"
+check "  the log names it, as a path from /, and its version" 1 \
+  "$(grep -c "^makerfs: the makers' Python: $pyw/python (Python 3\.[0-9]*\.[0-9]*)\$" "$work/fs.err")"
+unmounted
+"$here/target/debug/makerfs" --python "$pyw/nothing" "$ws" 2>> "$work/fs.err"
+check "  one that can't be run: makerfs won't start, and says why" "2 1 no" \
+  "$? $(grep -c "^makerfs: the makers' Python, $pyw/nothing, doesn't run: " "$work/fs.err") $(mountpoint -q "$mnt" && echo yes || echo no)"
+rm -r "$work/tree/pyset" "$pyw"
 
 echo "# from-scratch consistency: the store, after all of the above, as an empty one"
 # (DESIGN's mental model: what the store holds is what a fresh evaluation

@@ -5,7 +5,8 @@
 # example's makers.
 
 line-length = 120
-target-version = "py313"
+# (what makers run on: an image's Python, often older than this machine's)
+target-version = "py312"
 extend-exclude = [
   # (an old store, as it was: what's checked is that it's read as it is)
   "tests/fixtures",

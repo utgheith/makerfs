@@ -400,6 +400,9 @@ pub struct Inner {
     // the most memory the makers' process, and all it runs, may use
     // together, in bytes, if that's capped (see makers)
     memory: OnceLock<u64>,
+    // the makers' Python (main.rs's makers_python): python3, on the PATH,
+    // unless it's set
+    python: OnceLock<PathBuf>,
     // what tells the kernel what's changed, once mounted (see view_ended)
     notifier: OnceLock<fuser::Notifier>,
     next_job: AtomicU64,
@@ -1694,6 +1697,7 @@ impl MakerFs {
             stopping: AtomicBool::new(false),
             draining: AtomicBool::new(false),
             memory: OnceLock::new(),
+            python: OnceLock::new(),
             notifier: OnceLock::new(),
         }))
     }
@@ -1962,6 +1966,11 @@ impl MakerFs {
 
     pub fn cap_memory(&self, bytes: u64) {
         let _ = self.0.memory.set(bytes);
+    }
+
+    // the makers are to run with `python` (before any's run)
+    pub fn makers_python(&self, python: PathBuf) {
+        let _ = self.0.python.set(python);
     }
 
     // how many productions are running
@@ -3402,7 +3411,9 @@ impl Inner {
         if let Some(bytes) = self.memory.get() {
             cmd.args(memory_scope(*bytes));
         }
-        cmd.args(["python3", "-P", "-c", "import makerfs; makerfs.serve()"])
+        let python = self.python.get().map_or(Path::new("python3"), PathBuf::as_path);
+        cmd.arg(python)
+            .args(["-P", "-c", "import makerfs; makerfs.serve()"])
             // (which store's, for whoever looks: ps)
             .arg(&self.store)
             .env("PYTHONPATH", self.store.join(PY))

@@ -48,6 +48,11 @@ pub struct Makerfs {
     /// Make every failure kept again when it's next asked for (--retry-failed).
     #[serde(rename = "retry-failed")]
     pub retry_failed: bool,
+    /// The makers' Python: a program found on the PATH, or a path to one (a
+    /// venv's bin/python, say), relative to where makerfs is run. It's run
+    /// once at the start (--version), and makerfs stops if it can't be
+    /// (--python).
+    pub python: String,
 }
 
 /// mdeps's settings: every one, with its default (mdeps has none of its own).

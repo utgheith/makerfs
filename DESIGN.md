@@ -278,9 +278,16 @@ class Greetings(makerfs.Maker):
         return ["os101", "web201"]    # instances
 ```
 
-- One process runs them all (`python3 -c "import makerfs;
+- One process runs them all (`PYTHON -P -c "import makerfs;
   makerfs.serve()" STORE`), started at the first production, each
-  request a task on one event loop. makerfs and it speak JSON lines on
+  request a task on one event loop. PYTHON is the `python` setting:
+  `python3` on the PATH unless it's set, to a venv's `bin/python`, say,
+  so the makers' Python, and what they import, needn't be the machine's
+  (or an image's: the grader's makers run on one of its own, which its
+  container sees where the host does). makerfs runs it once at the start
+  (`--version`, in its log), and won't start if it can't. The library
+  itself runs on Python 3.12 and later (tools/typecheck.sh checks it as
+  3.12). makerfs and it speak JSON lines on
   its stdin and stdout: makerfs asks it to list, produce or give names,
   for a transaction; it says what the maker says as it goes (a log line,
   `req.say`, kept in the production's log and shown where makerfs runs;
