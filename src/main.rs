@@ -54,7 +54,7 @@
 // files: see "unit" for what's a unit here. The supervisor's own state is
 // in TREE/.makerfs.
 //
-// Not here: see README.md.
+// Not here: see DESIGN.md's limits.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CString, OsStr, OsString};
@@ -77,7 +77,12 @@ const FORK: &str = include_str!("fork.py");
 // (what decides: proved, see tools/verus-prove.sh)
 // (it's in the subset of Rust Verus checks: `i = i + 1`, `len() > 0` and an
 // `if` in an `if`, not `+=`, `is_empty` or let chains)
-#[allow(dead_code, clippy::assign_op_pattern, clippy::len_zero, clippy::collapsible_if)]
+#[allow(
+    dead_code,
+    clippy::assign_op_pattern,
+    clippy::len_zero,
+    clippy::collapsible_if
+)]
 mod verified_core;
 use verified_core::{ABSENT, Check, Core, Demand, Dep, Kind, Status, TxId, Unit, UnitId, Version};
 
@@ -2013,6 +2018,30 @@ impl Sup {
     }
 }
 
+// TREE is this process's, till it exits: a second makerfs waits. Each has the
+// records as it read them, and writes them all when it ends: two at once, and
+// the last to end would drop what the other made, which would be taken for
+// someone's own, and never made again. (What's run here doesn't hold it:
+// it's closed at an exec.)
+fn lock(own: &Path) -> std::io::Result<fs::File> {
+    let f = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(own.join("lock"))?;
+    match f.try_lock() {
+        Ok(()) => return Ok(f),
+        Err(fs::TryLockError::WouldBlock) => {}
+        Err(fs::TryLockError::Error(e)) => return Err(e),
+    }
+    eprintln!("makerfs: waiting for another makerfs on this tree to end");
+    f.lock()?;
+    Ok(f)
+}
+
+// (in the environment of all that's run here)
+const INSIDE: &str = "MAKERFS_INSIDE";
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let trace = args.first().is_some_and(|a| a == "--trace");
@@ -2022,11 +2051,17 @@ fn main() {
     else {
         die("usage: makerfs [--trace] TREE -- CMD [ARG...]")
     };
+    // (it can't have a listener of its own; and on the same tree, would wait
+    // for the one it's in for ever)
+    if std::env::var_os(INSIDE).is_some() {
+        die("can't be run under makerfs");
+    }
     let tree = fs::canonicalize(tree).unwrap_or_else(|e| die(&format!("{tree}: {e}")));
     let own = tree.join(".makerfs");
     if let Err(e) = fs::create_dir_all(own.join("tmp")) {
         die(&format!("{}: {e}", own.display()));
     }
+    let _lock = lock(&own).unwrap_or_else(|e| die(&format!("{}: {e}", own.join("lock").display())));
     if fs::symlink_metadata(own.join("unrecorded")).is_err()
         && let Err(e) = symlink("..", own.join("unrecorded"))
     {
@@ -2035,7 +2070,10 @@ fn main() {
     // (Python writes no caches of what it compiles: in a (maker) they'd
     // change the tree, and elsewhere go unrecorded, though one may be out of
     // date: it's taken for its source's if the size and the second are)
-    unsafe { std::env::set_var("PYTHONDONTWRITEBYTECODE", "1") };
+    unsafe {
+        std::env::set_var("PYTHONDONTWRITEBYTECODE", "1");
+        std::env::set_var(INSIDE, "1");
+    }
     // (what a maker leaves running, once it's gone, is ours, not init's: so
     // we're still its ancestor, and can read its memory with ptrace_scope 1)
     if unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) } != 0 {

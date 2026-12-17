@@ -473,6 +473,25 @@ run cat out3/x > /dev/null
 check "    of a maker.py's too" "inputs/secret
 out3/(maker)/maker.py" "$(reads out3/x)"
 check "    which ends with it" "" "$(run sh -c 'cat out3/left; sleep 0.1; pgrep -fx "sleep 98.6"' | grep '^[0-9]' || true)"
+# two on one tree: the second waits
+maker two 'cat ../inputs/two.txt > "$OUT"'
+run sh -c 'echo > began; sleep 1' > first &
+while [ ! -e began ]; do sleep 0.05; done
+check "another makerfs on the tree waits" "makerfs: waiting for another makerfs on this tree to end
+x
+y
+makerfs: made 1 (0 the same), 0 fresh" "$(run cat two/a)"
+wait
+echo z > inputs/two.txt
+check "  and what it made is made again" "z" "$(run cat two/a | head -1)"
+rm began
+timeout 20 "$S" . -- sh -c 'echo $PPID > began; exec sleep 97.5' 2> /dev/null &
+while [ ! -s began ]; do sleep 0.05; done
+kill -9 "$(cat began)"
+check "  not for one that was killed, though what it ran goes on" "z" "$(run cat two/a | head -1)"
+wait || true
+pkill -fx "sleep 97.5" || true
+check "  nor for the one it's in: it's refused" "makerfs: can't be run under makerfs" "$(run "$S" . -- true | head -1)"
 rm -f upper/names.txt count/names.txt
 check "mdeps" "count/names.txt
   count/(maker)/make

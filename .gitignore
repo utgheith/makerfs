@@ -1,10 +1,2 @@
 loop.sh
-__pycache__
 /target
-/workspace*
-/local.toml
-.makerfs/
-# (scala-cli's, building model/: make model)
-.bsp/
-.metals/
-.scala-build/
