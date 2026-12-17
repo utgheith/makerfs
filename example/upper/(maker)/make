@@ -1,0 +1,4 @@
+#!/bin/sh
+# upper/NAME: inputs/NAME in capitals (no such input: no such name)
+[ -e "../inputs/$1" ] || exit 2
+tr a-z A-Z < "../inputs/$1" > "$OUT"

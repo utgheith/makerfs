@@ -1,0 +1,11 @@
+#!/bin/sh
+# schedule TREE HUB [--url URL] [--now T]: the list of what's to be run
+# replaced by one for how the world is now (see todo.py): asks the git
+# server and the dropbox, makes what's out of date in TREE, and exits.
+# TREE and HUB are this scheduler's own; the list is in the database (see
+# db.py). To be run after a push, at the list's next deadline, and every
+# minute or so.
+set -eu
+here=$(cd "$(dirname "$0")" && pwd)
+touch "$1/clock/git" "$1/clock/dropbox"
+exec "$here/../../target/release/makerfs" "$1" -- "$here/.venv/bin/python" -P "$here/todo.py" "$@"

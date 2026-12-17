@@ -1,0 +1,3 @@
+#!/bin/sh
+# loop/a reads loop/b, which reads loop/a
+case $1 in a) cat b > "$OUT";; b) cat a > "$OUT";; *) exit 2;; esac

@@ -1,0 +1,37 @@
+#!/usr/bin/env -S python3 -P
+# milestones/<milestone>/runner [-n N]: runs the milestone's tests for
+# every student with something to grade, several at once, and reports them
+# in one table. In the mount. The work is runner.py's. For one student, run
+# theirs (runs/<student>/runner); the runners above (the project's, the
+# course's, the grader's) run every milestone's.
+#
+#   ./runner          in milestones/phase2/ (any milestone's)
+#   ./runner -n 3     a run more of each test, up to 3 (runs 0 to 2)
+import sys
+import time
+from pathlib import Path
+from types import ModuleType
+
+args = sys.argv[1:]
+n = 1
+if args[:1] == ["-n"] and len(args) == 2 and args[1].isdigit():
+    n = int(args[1])
+elif args:
+    sys.exit("usage: runner [-n N]")
+
+here = Path(__file__).parent
+# (no __pycache__ in the mount; and not imported, as Python would search, and
+# so list, this directory for every module)
+runner = ModuleType("runner")
+runner.__file__ = str(here / "runner.py")
+exec(compile((here / "runner.py").read_text(), runner.__file__, "exec"), runner.__dict__)
+
+start = time.monotonic()
+results = runner.run(here, n)
+for line in runner.report(results):
+    print(line)
+print(f"({time.monotonic() - start:.1f}s)")
+errors = runner.errors(results)
+for e in errors:
+    print(f"runner: {e}", file=sys.stderr)
+sys.exit(1 if errors else 0)

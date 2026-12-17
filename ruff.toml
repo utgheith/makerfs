@@ -1,16 +1,11 @@
 # Ruff's settings: `make format` formats the Python, `make lint` checks it.
 #
-# The Python is the makers' library (py/makerfs.py), the tools (tools/,
-# most of them scripts with no .py: the Makefile names them), and the
-# example's makers.
+# The Python is what forks makers (src/fork.py), the tests' fuzz.py, the tools
+# (scripts with no .py: the Makefile names them), and the example's makers.
 
 line-length = 120
 # (what makers run on: an image's Python, often older than this machine's)
 target-version = "py312"
-extend-exclude = [
-  # (an old store, as it was: what's checked is that it's read as it is)
-  "tests/fixtures",
-]
 
 [lint]
 # F: pyflakes (names unused, or undefined); I: imports, sorted; UP: what a

@@ -1,0 +1,9 @@
+#!/usr/bin/env python3
+# the same, a Python of its own for each (bench.sh compares them)
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from maker import produce
+
+produce(sys.argv[1], os.environ["OUT"])

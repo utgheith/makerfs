@@ -1,977 +1,2100 @@
-// makerfs [OPTIONS] [WORKSPACE]:
-// serves WORKSPACE/tree (the tree, or a link to it) at WORKSPACE/mount,
-// with what's produced kept in WORKSPACE/store, and reused by the next
-// run; the log (stderr) goes to WORKSPACE/log. WORKSPACE is ./workspace
-// unless it's given (see META, below, for all that's in it). OPTIONS are
-// --clean, --prune (the store's units no listing reaches dropped, at the
-// start: see prune.rs), --refresh CLOCK (any number of them),
-// --refresh-all, --retry-failed (every failure kept made again when it's
-// next asked, and what read it: for what makerfs can't see was fixed) and
-// --memory SIZE: the most memory the makers, and all they run, may use
-// together (SIZE in bytes, or with K, M, G or T; none for no cap),
-// three quarters of the machine's unless it's given; and --python PYTHON:
-// the makers' Python (python3, on the PATH, unless it's given; a venv's
-// bin/python, say). See DESIGN.md.
+// makerfs: files made on demand, by a seccomp supervisor.
+//
+//   makerfs [--trace] TREE -- CMD [ARG...]
+//
+// runs CMD (in the current directory) with TREE made on demand. A directory
+// D of TREE holding (maker)/make has every other name in it made, when
+// it's opened (or stat'ed, or exec'ed), by running `(maker)/make NAME` in
+// D, with OUT=the file to write it to. The maker exits 0 (made), 2 (no
+// such name: ENOENT) or anything else (failed: EIO). What a production
+// opens in TREE is its read set: a product is made again when something it
+// read changed (by inode, size and mtime), and kept (early cutoff) when
+// it's made the same. Products are plain files in TREE: what runs outside
+// the supervisor sees them as last made.
+//
+// A maker in Python can be (maker)/maker.py instead, with a function
+// produce(name, out): it's loaded once, and forked for each product (see
+// fork.py).
+//
+// What's made depends on the maker.py too, and all it reads when it's
+// loaded; unless there's a file (maker)/version: then on that instead.
+//
+// A maker may say what there is to make: (maker)/names, run as make is,
+// writes the names to OUT, a line each (a maker.py's names() returns
+// them). Then D's listing shows them: one not made yet is a placeholder,
+// an empty file no one may read, made when it's opened in here.
+//
+// A directory <NAME> of D is a template, if it has a maker, whose
+// instances (or instances()), run in D, says as names does what instances
+// of it D has. Each is a directory of D, with the template's files and
+// subdirectories, and its maker, which finds its instance's name in $NAME.
+//
+// If the template's (maker) has a file mkdir in it, its instances are the
+// directories people make there, with mkdir.
+//
+// A path under TREE/.makerfs/unrecorded is the same one under TREE, made if
+// need be, but not recorded as read: for what can't change what's made.
+//
+// What's opened as a directory is read too: its names.
+//
+// A product may be a directory: the maker makes one at OUT (names lists it
+// as NAME/). It's one product: what's read below it is a read of it, and
+// nothing below it can be written.
+//
+// The shape: the main thread is the supervisor, unfiltered. Each
+// production (and CMD) is run by a worker thread that has a filter of its
+// own, with a listener, on itself: whatever it forks and execs inherits
+// the filter. So a listener's notifications are its worker's transaction's
+// reads (of a maker.py's, which makes many at once, they're told apart by
+// process group: see Forker). A reader thread per listener turns them
+// into events for the supervisor, which answers them in any order:
+// CONTINUE once what's asked for is ready (the kernel then opens the real
+// file), or an error. What to make, and when, is up to the verified
+// core (verified_core.rs), which knows units and versions, not
+// files: see "unit" for what's a unit here. The supervisor's own state is
+// in TREE/.makerfs.
+//
+// Not here: see README.md.
 
-// eprintln!, but a line that can't be written (stderr's disk is full,
-// say) is dropped: eprintln! panics then, and a request that panics
-// leaves what it was producing unfinished, and whatever waits for it
-// waiting forever. (A whole line in one write, too: eprintln! writes it a
-// piece at a time.)
-macro_rules! say {
-    ($($t:tt)*) => {{
-        let line = format!("{}\n", format_args!($($t)*));
-        let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
-    }};
-}
+use std::collections::{HashMap, HashSet};
+use std::ffi::{CString, OsStr, OsString};
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::os::fd::{AsFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, symlink};
+use std::os::unix::process::CommandExt;
+use std::path::{Component, Path, PathBuf};
+use std::process::{ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::mpsc::{Sender, channel};
 
-mod activity;
-mod fs;
-// (the store's state, as files)
-mod filestore;
-// (the formats makerfs shares, store.json's: generated from schema/formats.scala)
-mod formats;
-mod persist;
-mod prune;
-// (verified_core.rs is in the subset of Rust Verus checks: `i = i + 1`, `len() > 0`
-// and an `if` in an `if`, not `+=`, `is_empty` or let chains)
-#[allow(clippy::assign_op_pattern, clippy::len_zero, clippy::collapsible_if)]
+use libc::{c_long, seccomp_notif, sock_filter};
+
+// (runs a maker.py)
+const FORK: &str = include_str!("fork.py");
+
+// (what decides: proved, see tools/verus-prove.sh)
+// (it's in the subset of Rust Verus checks: `i = i + 1`, `len() > 0` and an
+// `if` in an `if`, not `+=`, `is_empty` or let chains)
+#[allow(dead_code, clippy::assign_op_pattern, clippy::len_zero, clippy::collapsible_if)]
 mod verified_core;
+use verified_core::{ABSENT, Check, Core, Demand, Dep, Kind, Status, TxId, Unit, UnitId, Version};
 
-use std::path::{Path, PathBuf};
+// (in a forker's answers: not a job, but that it's loaded its maker)
+const LOADED: TxId = TxId::MAX;
+// (a worker: a pooled thread, filtered for good, with its listener)
+type Slot = usize;
 
-// What makerfs is given: a workspace, WORKSPACE, a directory of
-//
-//   store.json  its superblock (as a file system's), {"mount_path": PATH,
-//               "version": [MAJOR, MINOR]}: see below, and
-//               schema/formats.scala (Store), its format
-//   tree        the tree it mounts: a directory, or a link to one
-//               (ln -s ~/src/grader/template WORKSPACE/tree), the one thing in it
-//               that's put there by hand
-//   mount       where it's mounted (a link to it, elsewhere, for it there)
-//   store       the store: the products, their units and logs (see
-//               filestore.rs)
-//   log         makerfs's log
-//   lock        held while a makerfs uses it (see lock_workspace)
-//
-// all but tree made by makerfs, so all a program's given (makerfs, the
-// tools) is WORKSPACE. In store.json, version is that of the workspace's
-// format (its layout, and the store's files); mount_path, where it's
-// mounted, absolute, while it is, else null: set once it's mounted, null
-// again once it's unmounted (as a clean shut down's mark, a file system's
-// dirty bit: a path at the start is a run that didn't end so, a crash,
-// say). It's what says a directory is a workspace (so clearing its store,
-// with --clean, is safe). A makerfs uses a workspace of its own major
-// version, whatever its minor (a minor's change is one an older makerfs of
-// the major can read: say, what it doesn't use); one of another major, or
-// none, it refuses: --clean starts it over. Bump the major when the format
-// changes so an older makerfs couldn't read it, the minor when it changes
-// so it could.
-const META: &str = "store.json";
-// (2.0: the workspace's layout, store.json in it, not the store; 1.1:
-// mount_path). tools/mzfs writes a new workspace's too: it changes with this.
-const VERSION: (i64, i64) = (2, 0);
-const W_TREE: &str = "tree";
-const W_MOUNT: &str = "mount";
-const W_STORE: &str = "store";
-const W_LOG: &str = "log";
-const W_LOCK: &str = "lock";
-// (an older makerfs's workspace: its store in s/, with its store.json, or,
-// before that, its .makerfs-store, which this one can't read)
-const OLD_STORE: &str = "s";
-const OLD_MARK: &str = ".makerfs-store";
-
-// from here on, what makerfs says (its makers' too, as it says it) goes to
-// the end of `log`, after what earlier runs said (one that crashed, say)
-fn log_to(log: &Path) {
-    use std::os::fd::AsRawFd;
-    let f = std::fs::OpenOptions::new()
-        .append(true)
-        .create(true)
-        .open(log)
-        .unwrap_or_else(|e| {
-            say!("makerfs: {}: {e}", log.display());
-            std::process::exit(2)
-        });
-    say!("makerfs: logging to {}", log.display());
-    if unsafe { libc::dup2(f.as_raw_fd(), 2) } < 0 {
-        say!(
-            "makerfs: logging to {}: {}",
-            log.display(),
-            std::io::Error::last_os_error()
-        );
-        std::process::exit(2)
-    }
+enum Event {
+    // (a worker's listener, once its filter is installed, and its thread)
+    Listener(Slot, RawFd, i32),
+    Notif(Slot, RawFd, seccomp_notif),
+    // (a listener none of whose tasks are left)
+    Hup(RawFd),
+    // (a worker's command exited: its code, -1 if it didn't exit)
+    Done(Slot, i32),
+    // (a worker's forker started: its pipes)
+    ForkerUp(Slot, ChildStdin, ChildStdout),
+    // (a forker's answer: "TX CODE", a job of it done)
+    Reply(Slot, TxId, i32),
 }
 
-// Why a mount may have failed, as far as can be told: what to see to.
-// Not root, makerfs mounts by fusermount3, the first on the PATH, which
-// can mount only setuid root (Homebrew's libfuse's isn't, and comes first
-// with Homebrew's PATH). And where AppArmor is, its fusermount3 profile
-// mounts only below some directories ($HOME, /tmp, /mnt, /media, ...): it
-// refuses the rest with "Permission denied", saying so in the kernel's log.
-fn mount_hint(e: &std::io::Error) -> String {
-    use std::os::unix::fs::MetadataExt;
-    if unsafe { libc::geteuid() } == 0 {
-        return String::new();
-    }
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    let found = std::env::split_paths(&path)
-        .map(|d| d.join("fusermount3"))
-        .find(|f| f.is_file());
-    match found.as_ref().map(|f| (f, std::fs::metadata(f))) {
-        None => {
-            return " (no fusermount3 on the PATH: it's fuse3's, setuid root)".to_string();
-        }
-        Some((f, Ok(m))) if m.uid() != 0 || m.mode() & 0o4000 == 0 => {
-            return format!(
-                " (the fusermount3 first on the PATH, {}, isn't setuid root, so it can't mount as you: Homebrew's libfuse's, say. Put the system's first: ln -s /usr/bin/fusermount3 ~/.local/bin/, with ~/.local/bin before Homebrew's)",
-                f.display()
-            );
-        }
-        _ => {}
-    }
-    // (fusermount3's own failure comes as its message)
-    if (e.kind() == std::io::ErrorKind::PermissionDenied
-        || e.to_string().contains("Permission denied"))
-        && std::path::Path::new("/sys/kernel/security/apparmor").exists()
-    {
-        return " (AppArmor's fusermount3 profile may not let it mount here: journalctl -k says, if it's that; a mount point under $HOME or /tmp is allowed)".to_string();
-    }
-    String::new()
+// what a worker's given to run
+enum Job {
+    Run(Command),
+    Fork(Command),
 }
 
-// Whether makerfs is mounted at `mount` (its own, then: one at a time).
-fn mounted(mount: &Path) -> bool {
-    let Ok(t) = std::fs::read_to_string("/proc/self/mounts") else {
-        return false;
+// ---- the filter
+
+const AUDIT_ARCH_X86_64: u32 = 0xC000_003E;
+const X32_SYSCALL_BIT: u32 = 0x4000_0000;
+
+// the syscalls that name a path to read (a stat or an exec is a read too)
+const TRACED: [c_long; 16] = [
+    libc::SYS_readlink,
+    libc::SYS_readlinkat,
+    libc::SYS_chdir,
+    libc::SYS_open,
+    libc::SYS_openat,
+    libc::SYS_openat2,
+    libc::SYS_creat,
+    libc::SYS_stat,
+    libc::SYS_lstat,
+    libc::SYS_newfstatat,
+    libc::SYS_statx,
+    libc::SYS_access,
+    libc::SYS_faccessat,
+    libc::SYS_faccessat2,
+    libc::SYS_execve,
+    libc::SYS_execveat,
+];
+
+fn filter() -> Vec<sock_filter> {
+    let ld = |k: u32| sock_filter {
+        code: (libc::BPF_LD | libc::BPF_W | libc::BPF_ABS) as u16,
+        jt: 0,
+        jf: 0,
+        k,
     };
-    // (a space in the path is written \040)
-    let at = mount.to_string_lossy().replace(' ', "\\040");
-    t.lines().any(|l| {
-        let f: Vec<&str> = l.split(' ').collect();
-        f.len() > 2 && f[0] == "makerfs" && f[1] == at && f[2].starts_with("fuse")
-    })
-}
-
-// The mount, if it's still there once the session's gone, detached: what
-// fuser does as root is a plain umount, which fails while anything has a
-// file open in it, or its directory (the makers' programs, killed only
-// after this: see main), and leaves it. (Not as root, it goes through
-// fusermount3 -u, which detaches it: as here.)
-fn detach(mount: &Path) {
-    if !mounted(mount) {
-        return;
-    }
-    let Ok(c) = std::ffi::CString::new(mount.as_os_str().as_encoded_bytes()) else {
-        return;
+    let ret = |k: u32| sock_filter {
+        code: (libc::BPF_RET | libc::BPF_K) as u16,
+        jt: 0,
+        jf: 0,
+        k,
     };
-    if unsafe { libc::umount2(c.as_ptr(), libc::MNT_DETACH) } == 0 {
-        say!("makerfs: detached {}, which was busy", mount.display());
-    } else {
-        say!(
-            "makerfs: {} is still mounted: {}",
-            mount.display(),
-            std::io::Error::last_os_error()
-        );
-    }
-}
-
-// makerfs's options that take a value, and those that don't
-const VALUED: [&str; 3] = ["--refresh", "--memory", "--python"];
-const FLAGS: [&str; 4] = ["--clean", "--prune", "--refresh-all", "--retry-failed"];
-// (what's given by place, as the settings name it)
-const PLACED: [&str; 1] = ["workspace"];
-// every setting's default, beside makerfs; this directory's own
-const SETTINGS: &str = "makerfs.toml";
-const LOCAL: &str = "local.toml";
-
-// makerfs's settings, in four layers, each over the ones before it (as the
-// tools take theirs: tools/mconfig.py):
-//
-//   1. makerfs.toml beside makerfs (built: target/PROFILE/, copied there by
-//      build.rs; installed: PREFIX/bin): every setting, with its value.
-//      makerfs has none of its own: one missing there, or one there that
-//      isn't makerfs's, is an error.
-//   2. ./local.toml, its [makerfs] table. Its tables are the programs'
-//      (formats::TOOLS), and no other.
-//   3. The environment: makerfs.KEY=VALUE.
-//   4. The command line, its WORKSPACE too.
-//
-// A key is an option's name (refresh-all), or workspace; a value is of the type makerfs.toml's is. In the environment, it's
-// as TOML writes it (true, ["a", "b"]), but a string's as it is (no
-// quotes), and an array may be one string alone. "" is a setting not set.
-// Relative paths are from where makerfs is run. They're
-// schema/formats.scala's Makerfs (makerfs.toml's generated from it).
-fn settings(line: Vec<String>) -> formats::Makerfs {
-    let here = std::env::current_exe()
-        .ok()
-        .and_then(|e| e.parent().map(|d| d.join(SETTINGS)))
-        .unwrap_or_else(|| PathBuf::from(SETTINGS));
-    let fail = |why: String| -> ! {
-        say!("makerfs: {why}");
-        std::process::exit(2)
+    let jump = |op: u32, k: u32, jt: u8, jf: u8| sock_filter {
+        code: (libc::BPF_JMP | op | libc::BPF_K) as u16,
+        jt,
+        jf,
+        k,
     };
-    let read = |file: &Path| -> toml::Table {
-        let text = std::fs::read_to_string(file)
-            .unwrap_or_else(|e| fail(format!("{}: {e}", file.display())));
-        text.parse().unwrap_or_else(|e: toml::de::Error| {
-            // (where, as Python's tomllib says it: line and column, from 1)
-            let at = e.span().map_or(0, |s| s.start).min(text.len());
-            let line = text[..at].matches('\n').count() + 1;
-            let column = at - text[..at].rfind('\n').map_or(0, |i| i + 1) + 1;
-            fail(format!(
-                "{}: {} (at line {line}, column {column})",
-                file.display(),
-                e.message()
-            ))
-        })
-    };
-    let base = read(&here);
-    let keys: Vec<&str> = VALUED
-        .iter()
-        .chain(&FLAGS)
-        .map(|o| &o[2..])
-        .chain(PLACED)
-        .collect();
-    for k in &keys {
-        if !base.contains_key(*k) {
-            fail(format!("{}: no {k}: it has every setting", here.display()))
-        }
+    // (0 the arch; 1 x86_64?; 2 the number; 3 x32?; 4.. the traced; then
+    // io_uring_setup?, and the returns)
+    let n = TRACED.len();
+    let (notify, enosys, kill) = (6 + n, 7 + n, 8 + n);
+    let to = |from: usize, target: usize| (target - from - 1) as u8;
+    let mut f = vec![
+        ld(4),
+        jump(libc::BPF_JEQ, AUDIT_ARCH_X86_64, 0, to(1, kill)),
+        ld(0),
+        jump(libc::BPF_JGE, X32_SYSCALL_BIT, to(3, kill), 0),
+    ];
+    for (i, nr) in TRACED.iter().enumerate() {
+        f.push(jump(libc::BPF_JEQ, *nr as u32, to(4 + i, notify), 0));
     }
-    let typed = |k: &str, v: toml::Value, at: &str| -> toml::Value {
-        let Some(b) = base.get(k) else {
-            fail(format!(
-                "{at}: not one of makerfs's (see {})",
-                here.display()
-            ))
-        };
-        if b.type_str() != v.type_str() {
-            fail(format!(
-                "{at}: {}, as its default is, not {}",
-                b.type_str(),
-                v.type_str()
-            ))
-        }
-        v
-    };
-    for k in base.keys() {
-        if !keys.contains(&k.as_str()) {
-            fail(format!("{}: {k}: not one of makerfs's", here.display()))
-        }
-    }
-    let mut merged = base.clone();
-    if Path::new(LOCAL).is_file() {
-        let mut tables = read(Path::new(LOCAL));
-        // (a table of a program's alone, so a misspelled one isn't missed)
-        if let Some(k) = tables
-            .keys()
-            .find(|k| !formats::TOOLS.contains(&k.as_str()))
-        {
-            fail(format!(
-                "{LOCAL}: [{k}]: not one of the programs' ({})",
-                formats::TOOLS.join(", ")
-            ))
-        }
-        match tables.remove("makerfs") {
-            None => {}
-            Some(toml::Value::Table(t)) => {
-                for (k, v) in t {
-                    let v = typed(&k, v, &format!("{LOCAL}: [makerfs] {k}"));
-                    merged.insert(k, v);
-                }
-            }
-            Some(_) => fail(format!("{LOCAL}: makerfs: a table, [makerfs]")),
-        }
-    }
-    let mut env: Vec<(String, String)> = std::env::vars()
-        .filter(|(k, _)| k.starts_with("makerfs."))
-        .collect();
-    env.sort();
-    for (var, text) in env {
-        let k = &var["makerfs.".len()..];
-        let at = format!("${var}");
-        let v = match base.get(k) {
-            Some(toml::Value::String(_)) => toml::Value::String(text),
-            Some(toml::Value::Array(_)) if !text.trim_start().starts_with('[') => {
-                toml::Value::Array(vec![toml::Value::String(text)])
-            }
-            _ => format!("v = {text}")
-                .parse::<toml::Table>()
-                .ok()
-                .and_then(|mut t| t.remove("v"))
-                .unwrap_or_else(|| fail(format!("{at}: {text:?} isn't a TOML value"))),
-        };
-        merged.insert(k.to_string(), typed(k, v, &at));
-    }
-    // (the command line's)
-    let (mut given, mut placed) = (toml::Table::new(), Vec::new());
-    let mut it = line.into_iter();
-    while let Some(a) = it.next() {
-        let key = a.trim_start_matches('-').to_string();
-        if FLAGS.contains(&a.as_str()) {
-            given.insert(key, toml::Value::Boolean(true));
-        } else if VALUED.contains(&a.as_str()) {
-            let v = toml::Value::String(it.next().unwrap_or_else(|| usage()));
-            if a == "--refresh" {
-                match given
-                    .entry(key)
-                    .or_insert_with(|| toml::Value::Array(Vec::new()))
-                {
-                    toml::Value::Array(vs) => vs.push(v),
-                    _ => unreachable!(),
-                }
-            } else {
-                given.insert(key, v);
-            }
-        } else if a.starts_with("--") {
-            usage()
-        } else {
-            placed.push(a);
-        }
-    }
-    if placed.len() > PLACED.len() {
-        usage()
-    }
-    for (k, v) in PLACED.iter().zip(placed) {
-        merged.insert(k.to_string(), toml::Value::String(v));
-    }
-    merged.extend(given);
-    toml::Value::Table(merged)
-        .try_into()
-        .unwrap_or_else(|e: toml::de::Error| fail(format!("its settings: {}", e.message())))
-}
-
-fn usage() -> ! {
-    say!(
-        "usage: makerfs [--clean] [--prune] [--refresh CLOCK]... [--refresh-all] [--retry-failed] [--memory SIZE|none] [--python PYTHON] [WORKSPACE]"
-    );
-    std::process::exit(2)
-}
-
-// SIZE in bytes: a number, maybe with K, M, G or T (times 1024s)
-fn size(text: &str) -> Option<u64> {
-    let (n, times) = match text.char_indices().last()? {
-        (i, 'K' | 'k') => (&text[..i], 1u64 << 10),
-        (i, 'M' | 'm') => (&text[..i], 1 << 20),
-        (i, 'G' | 'g') => (&text[..i], 1 << 30),
-        (i, 'T' | 't') => (&text[..i], 1 << 40),
-        _ => (text, 1),
-    };
-    n.parse::<u64>()
-        .ok()
-        .and_then(|n| n.checked_mul(times))
-        .filter(|&b| b > 0)
-}
-
-// the machine's memory, in bytes
-fn machine_memory() -> Option<u64> {
-    let info = std::fs::read_to_string("/proc/meminfo").ok()?;
-    let kb = info
-        .lines()
-        .find_map(|l| l.strip_prefix("MemTotal:"))?
-        .trim()
-        .strip_suffix("kB")?;
-    kb.trim().parse::<u64>().ok().map(|k| k * 1024)
-}
-
-// Whether what's run in a scope of `bytes` of memory (fs::memory_scope)
-// can be, here: Err with why not (no systemd for the user, say).
-fn can_cap(bytes: u64) -> Result<(), String> {
-    let scope = fs::memory_scope(bytes);
-    let out = std::process::Command::new(&scope[0])
-        .args(&scope[1..])
-        .arg("true")
-        .stdin(std::process::Stdio::null())
-        .output()
-        .map_err(|e| format!("{}: {e}", scope[0]))?;
-    if out.status.success() {
-        return Ok(());
-    }
-    let why = String::from_utf8_lossy(&out.stderr);
-    Err(why
-        .lines()
-        .next()
-        .map_or_else(|| out.status.to_string(), str::to_string))
-}
-
-fn bytes_text(b: u64) -> String {
-    match b {
-        _ if b >= 1 << 30 => format!("{:.1}G", b as f64 / (1u64 << 30) as f64),
-        _ if b >= 1 << 20 => format!("{:.1}M", b as f64 / (1u64 << 20) as f64),
-        _ => format!("{b} bytes"),
-    }
-}
-
-// The makers' Python, as the python setting names it: a program on the
-// PATH, as it is (python3); a path, absolute, from where makerfs is run
-// (the makers' process runs elsewhere). Not resolved: a venv's bin/python
-// is a link to its interpreter, and is a venv only by its own path.
-fn makers_python(p: &str) -> PathBuf {
-    if p.is_empty() {
-        say!("makerfs: python: a program (python3), or a path to one");
-        std::process::exit(2)
-    }
-    if !p.contains('/') {
-        return PathBuf::from(p);
-    }
-    std::path::absolute(p).unwrap_or_else(|e| {
-        say!("makerfs: python {p}: {e}");
-        std::process::exit(2)
-    })
-}
-
-// what `python --version` says, or why it can't be run
-fn python_version(python: &Path) -> Result<String, String> {
-    let out = std::process::Command::new(python)
-        .arg("--version")
-        .stdin(std::process::Stdio::null())
-        .output()
-        .map_err(|e| e.to_string())?;
-    let said = String::from_utf8_lossy(if out.stdout.is_empty() {
-        &out.stderr
-    } else {
-        &out.stdout
-    })
-    .trim()
-    .to_string();
-    if out.status.success() {
-        Ok(said)
-    } else {
-        Err(format!("{} ({said})", out.status))
-    }
-}
-
-fn absolute(p: &str) -> PathBuf {
-    std::fs::canonicalize(p).unwrap_or_else(|e| {
-        say!("makerfs: {p}: {e}");
-        std::process::exit(2)
-    })
-}
-
-// makes directory `p` (and what's above it) if there's nothing there, and
-// says so. (Something there it can't see, such as the mount a crash left,
-// is for later: see main.)
-fn make_dir(p: &str) {
-    if std::fs::symlink_metadata(p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
-        if let Err(e) = std::fs::create_dir_all(p) {
-            say!("makerfs: making {p}: {e}");
-            std::process::exit(2)
-        }
-        say!("makerfs: made {p}");
-    }
-}
-
-// Whether `ws` is a workspace this makerfs can use (see META), or a new
-// one (no store.json, and no store yet); with `clean`, any workspace of a
-// makerfs's, an older one's too (its store's emptied). Else it says why
-// not, and exits.
-fn check_workspace(ws: &Path, clean: bool) {
-    let refuse = |why: String| -> ! {
-        say!("makerfs: {}: {why}", ws.display());
-        std::process::exit(2)
-    };
-    if ws.join(META).exists() {
-        let garbled = || -> ! {
-            refuse(format!(
-                "its {META} is garbled (see schema/formats.scala, Store): start it over with --clean"
-            ))
-        };
-        match version_of(ws) {
-            _ if clean => {}
-            None => garbled(),
-            Some((major, minor)) if major != VERSION.0 => refuse(format!(
-                "a workspace of version {major}.{minor}, which this makerfs (its workspaces {}.{}) can't read: start it over with --clean",
-                VERSION.0, VERSION.1
-            )),
-            // (of this major: what it is, all of it)
-            Some(_) if read_meta(ws).is_none() => garbled(),
-            Some(_) => {}
-        }
-        return;
-    }
-    let old = ws.join(OLD_STORE);
-    if old.join(META).exists() || old.join(OLD_MARK).exists() {
-        if !clean {
-            refuse(format!(
-                "a workspace of an older makerfs (its store in {OLD_STORE}/), which this one can't read: start it over with --clean"
-            ))
-        }
-        return;
-    }
-    let store = ws.join(W_STORE);
-    if std::fs::read_dir(&store).is_ok_and(|mut d| d.next().is_some()) {
-        refuse(format!(
-            "its {W_STORE}/ isn't empty, and there's no {META}: it isn't a workspace of makerfs's"
-        ))
-    }
-}
-
-// the version in the workspace's store.json, if it's there, as it should
-// be, whatever else is (another major's may be another Store: what's
-// always so is its version)
-fn version_of(ws: &Path) -> Option<(i64, i64)> {
-    let text = std::fs::read_to_string(ws.join(META)).ok()?;
-    let v = serde_json::from_str::<serde_json::Value>(&text).ok()?;
-    match v.get("version")?.as_array()?[..] {
-        [ref major, ref minor] => Some((major.as_i64()?, minor.as_i64()?)),
-        _ => None,
-    }
-}
-
-// the workspace's store emptied (made if need be), and an older makerfs's
-// store (s/) gone, and its store.json made new
-fn clear_store(ws: &Path) -> std::io::Result<()> {
-    let store = ws.join(W_STORE);
-    for d in [&store, &ws.join(OLD_STORE)] {
-        if let Ok(entries) = std::fs::read_dir(d) {
-            for e in entries.flatten() {
-                fs::remove_tree(&e.path())?;
-            }
-        }
-    }
-    let _ = std::fs::remove_dir(ws.join(OLD_STORE));
-    std::fs::create_dir_all(&store)?;
-    let _ = std::fs::remove_file(ws.join(META));
-    write_meta(ws, None)
-}
-
-// store.json, or None if it isn't there, or isn't a Store
-fn read_meta(ws: &Path) -> Option<formats::Store> {
-    serde_json::from_str(&std::fs::read_to_string(ws.join(META)).ok()?).ok()
-}
-
-// store.json, its mount_path `mount` (None: null), and its version at least
-// this makerfs's (a newer minor's kept, and what it added, its rest: an
-// older makerfs of the major leaves alone what it doesn't know), written
-// durably
-fn write_meta(ws: &Path, mount: Option<&Path>) -> std::io::Result<()> {
-    let (version, rest) = match read_meta(ws) {
-        Some(s) if s.version.0 == VERSION.0 && s.version.1 > VERSION.1 => (s.version, s.rest),
-        Some(s) => (VERSION, s.rest),
-        None => (VERSION, Default::default()),
-    };
-    let store = formats::Store {
-        mount_path: mount.map(|m| m.to_string_lossy().into_owned()),
-        version,
-        rest,
-    };
-    let mut text = serde_json::to_string(&store)?;
-    text.push('\n');
-    persist::write_durably(&ws.join(META), text.as_bytes())
-}
-
-// The workspace, locked for this makerfs, while it runs: one store, one
-// makerfs. Two at once would undo each other: a start sets aside the
-// product directories its snapshot doesn't name (the other's newest),
-// kills what's running in the store's scratch space (the other's makers),
-// and each would write its snapshot over the other's. A flock, which the
-// kernel lets go of however makerfs ends, a crash too; not inherited by
-// what it runs (Rust opens files close-on-exec). Its pid, in the file, is
-// for saying who has it (in a container, the pid it has there).
-fn lock_workspace(ws: &Path) -> std::fs::File {
-    use std::io::{Read, Seek, Write};
-    use std::os::fd::AsRawFd;
-    let path = ws.join(W_LOCK);
-    let mut f = match std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&path)
-    {
-        Ok(f) => f,
-        Err(e) => {
-            say!("makerfs: locking the workspace ({}): {e}", path.display());
-            std::process::exit(2)
-        }
-    };
-    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        let e = std::io::Error::last_os_error();
-        if e.raw_os_error() == Some(libc::EWOULDBLOCK) {
-            let mut pid = String::new();
-            let _ = f.read_to_string(&mut pid);
-            let who = match pid.trim() {
-                "" => String::new(),
-                p => format!(" (pid {p})"),
-            };
-            say!(
-                "makerfs: {} is in use by another makerfs{who}: a workspace is one makerfs's at a time",
-                ws.display()
-            );
-        } else {
-            say!("makerfs: locking the workspace ({}): {e}", path.display());
-        }
-        std::process::exit(2)
-    }
-    let _ = f
-        .set_len(0)
-        .and_then(|()| f.rewind())
-        .and_then(|()| writeln!(f, "{}", std::process::id()));
+    // (io_uring's operations aren't syscalls: they'd go unseen)
+    f.push(jump(
+        libc::BPF_JEQ,
+        libc::SYS_io_uring_setup as u32,
+        to(4 + n, enosys),
+        0,
+    ));
+    f.push(ret(libc::SECCOMP_RET_ALLOW));
+    f.push(ret(libc::SECCOMP_RET_USER_NOTIF));
+    f.push(ret(libc::SECCOMP_RET_ERRNO | libc::ENOSYS as u32));
+    f.push(ret(libc::SECCOMP_RET_KILL_PROCESS));
     f
 }
 
-// productions' scratch space, emptied at every start (what was there set
-// aside, to be deleted meanwhile: see fs::TRASH)
-fn clear_tmp(store: &Path) -> std::io::Result<()> {
-    let tmp = store.join("tmp");
-    fs::set_aside(store, &tmp)?;
-    std::fs::create_dir(&tmp)
-}
-
-// makerfs RUN_MAKER PARENT DIR PROGRAM ARG...: how makerfs (PARENT)
-// starts the makers' process (see fs::Inner::makers). It leads a process
-// group of its own (so a ^C where makerfs runs isn't sent to it: makerfs
-// decides); then it goes into DIR and runs PROGRAM there. It ends when
-// makerfs does, its stdin closing (makerfs.serve). (Not PR_SET_PDEATHSIG,
-// which is sent when the *thread* that started it ends, and tokio's come
-// and go: it killed the makers' process, and the tests in it, in a run.)
-fn run_maker(args: &[std::ffi::OsString]) -> ! {
-    use std::os::unix::process::CommandExt;
-    let [parent, dir, program, rest @ ..] = args else {
-        std::process::exit(2)
+// installs the filter on the calling thread (only: no TSYNC), its listener
+fn install() -> RawFd {
+    let f = filter();
+    let prog = libc::sock_fprog {
+        len: f.len() as u16,
+        filter: f.as_ptr() as *mut sock_filter,
     };
     unsafe {
-        libc::setpgid(0, 0);
+        if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+            die(&format!(
+                "no_new_privs: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let fd = libc::syscall(
+            libc::SYS_seccomp,
+            libc::SECCOMP_SET_MODE_FILTER,
+            libc::SECCOMP_FILTER_FLAG_NEW_LISTENER,
+            &prog as *const libc::sock_fprog,
+        );
+        if fd < 0 {
+            die(&format!("seccomp: {}", std::io::Error::last_os_error()));
+        }
+        fd as RawFd
     }
-    // (makerfs gone before that: so is this)
-    if parent.to_str().and_then(|p| p.parse::<libc::pid_t>().ok())
-        != Some(unsafe { libc::getppid() })
-    {
-        std::process::exit(1)
-    }
-    if let Err(e) = std::env::set_current_dir(dir) {
-        say!("makerfs: going into {}: {e}", dir.display());
-        std::process::exit(1)
-    }
-    let e = std::process::Command::new(program).args(rest).exec();
-    say!("makerfs: can't run {}: {e}", program.display());
-    std::process::exit(127)
 }
 
-fn main() {
-    let all: Vec<std::ffi::OsString> = std::env::args_os().collect();
-    if all.get(1).is_some_and(|a| a == fs::RUN_MAKER) {
-        run_maker(&all[2..])
-    }
-    let s = settings(std::env::args().skip(1).collect());
-    let (clean, prune, refresh_all, retry_failed) =
-        (s.clean, s.prune, s.refresh_all, s.retry_failed);
-    let refresh = s.refresh;
-    // (None: not set; Some(None): none)
-    let memory: Option<Option<u64>> = match s.memory.as_str() {
-        "" => None,
-        "none" => Some(None),
-        m => Some(Some(size(m).unwrap_or_else(|| {
-            say!(
-                "makerfs: memory {m}: a size is a number of bytes, maybe with K, M, G or T, or none"
-            );
-            std::process::exit(2)
-        }))),
-    };
-    let python = makers_python(&s.python);
-    let w = s.workspace;
-    if w.is_empty() {
-        say!(
-            "makerfs: a WORKSPACE is required: on the command line, in {LOCAL} ([makerfs] workspace = ...), or as makerfs.workspace=..."
-        );
-        std::process::exit(2)
-    }
-    make_dir(&w);
-    let ws = absolute(&w);
-    // (the tree: put there by hand, as itself or a link to it)
-    let tree = std::fs::canonicalize(ws.join(W_TREE)).unwrap_or_else(|e| {
-        say!(
-            "makerfs: {}: {e}: it's the tree to mount, a directory or a link to one (ln -s ~/src/grader/template {})",
-            ws.join(W_TREE).display(),
-            ws.join(W_TREE).display()
-        );
-        std::process::exit(2)
+fn die(why: &str) -> ! {
+    eprintln!("makerfs: {why}");
+    std::process::exit(1)
+}
+
+// a worker: a thread that filters itself, then runs the jobs it's given,
+// one at a time. A job's command, its leader, is a process group of its own,
+// killed when it exits. What leaves the group (by setsid, say) is still
+// below the leader, a subreaper: an orphan becomes its child. So a call is
+// the job's if its process is, or is below, the leader; and what's left
+// when the leader exits becomes ours, and is killed (see reap).
+fn worker(slot: Slot, events: Sender<Event>) -> Sender<Job> {
+    let (jobs, rx) = channel::<Job>();
+    std::thread::spawn(move || {
+        let fd = install();
+        match LISTENERS.get(slot) {
+            Some(l) => l.store(fd, Ordering::Relaxed),
+            None => die("too many jobs at once"),
+        }
+        let _ = events.send(Event::Listener(slot, fd, unsafe { libc::gettid() }));
+        for job in rx {
+            let (mut cmd, forker) = match job {
+                Job::Run(cmd) => (cmd, false),
+                Job::Fork(cmd) => (cmd, true),
+            };
+            cmd.process_group(0);
+            if forker {
+                cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
+            }
+            let code = match cmd.spawn() {
+                Ok(mut child) => {
+                    if let (Some(i), Some(o)) = (child.stdin.take(), child.stdout.take()) {
+                        let _ = events.send(Event::ForkerUp(slot, i, o));
+                    }
+                    let code = child.wait().ok().and_then(|s| s.code()).unwrap_or(-1);
+                    unsafe { libc::killpg(child.id() as i32, libc::SIGKILL) };
+                    code
+                }
+                Err(e) => {
+                    eprintln!("makerfs: {:?}: {e}", cmd.get_program());
+                    -1
+                }
+            };
+            let _ = events.send(Event::Done(slot, code));
+        }
     });
-    if !tree.is_dir() {
-        say!("makerfs: {}: not a directory", tree.display());
-        std::process::exit(2)
-    }
-    // (not canonicalized: a mount a crash left can't be looked at)
-    let (mount, store) = (ws.join(W_MOUNT), ws.join(W_STORE));
-    if ws.starts_with(&tree) {
-        say!(
-            "makerfs: {} is in its tree ({}): it'd be mounted in itself",
-            ws.display(),
-            tree.display()
-        );
-        std::process::exit(2)
-    }
-    log_to(&ws.join(W_LOG));
-    // (held to the end: dropped, it's let go of)
-    let _locked = lock_workspace(&ws);
-    check_workspace(&ws, clean);
-    make_dir(&mount.to_string_lossy());
-    make_dir(&store.to_string_lossy());
-    // (mounted when the last run ended, as store.json says: it didn't end
-    // cleanly; what's below sees to what that left)
-    if let Some(at) = read_meta(&ws).and_then(|s| s.mount_path) {
-        say!(
-            "makerfs: the workspace's last run, at {at}, didn't end cleanly (a crash, or killed): its mount_path is still set"
-        );
-    }
+    jobs
+}
 
-    let has_state = filestore::has_state(&store);
-    // (its state, as read: the writer's to start from)
-    let mut index = None;
-    let loaded = if clean {
-        None
-    } else if has_state && !prune {
-        // (loaded when touched: what's read now is what's not loaded)
-        let (lazy, read) = filestore::read_lazy(&store).unwrap_or_else(|why| {
-            say!("makerfs: reading the store's state: {why}");
-            std::process::exit(1)
-        });
-        index = Some(read);
-        match fs::MakerFs::load_lazy(
-            tree.clone(),
-            store.clone(),
-            mount.clone(),
-            lazy,
-            retry_failed,
-        ) {
-            Ok(fs) => Some(fs),
-            Err(why) => {
-                say!("makerfs: loading the store's state: {why}");
-                std::process::exit(1)
-            }
-        }
-    } else if has_state {
-        // (all of it, to be pruned; a failure is said, not started over:
-        // what's there is kept)
-        let (snap, read) = filestore::read_state(&store).unwrap_or_else(|why| {
-            say!("makerfs: reading the store's state: {why}");
-            std::process::exit(1)
-        });
-        index = Some(read);
-        match fs::MakerFs::load(
-            tree.clone(),
-            store.clone(),
-            mount.clone(),
-            prune,
-            snap,
-            retry_failed,
-        ) {
-            Ok(fs) => Some(fs),
-            Err(why) => {
-                say!("makerfs: loading the store's state: {why}");
-                std::process::exit(1)
-            }
-        }
-    } else {
-        None
-    };
-    let fs = match loaded {
-        Some(fs) => fs,
-        None => {
-            if let Err(e) = clear_store(&ws) {
-                say!("makerfs: clearing {}: {e}", store.display());
-                std::process::exit(1)
-            }
-            fs::MakerFs::new(tree, store.clone(), mount.clone())
-        }
-    };
-    // (before its scratch space goes: what a crash left running there)
-    match fs::kill_makers(&store) {
-        0 => {}
-        n => say!("makerfs: killed {n} processes the last run's makers left running"),
-    }
-    // (and, with them gone, the mount a crash left, if it's there: "not
-    // connected", which mounting on would fail)
-    if std::fs::metadata(&mount)
-        .err()
-        .and_then(|e| e.raw_os_error())
-        == Some(libc::ENOTCONN)
-    {
-        let ok = std::process::Command::new("fusermount3")
-            .arg("-u")
-            .arg(&mount)
-            .status()
-            .is_ok_and(|s| s.success());
-        say!(
-            "makerfs: {} was left mounted by a crash: {}",
-            mount.display(),
-            if ok {
-                "unmounted"
-            } else {
-                "couldn't unmount it"
-            }
-        );
-    }
-    if let Err(e) = clear_tmp(&store) {
-        say!("makerfs: {}: {e}", store.join("tmp").display());
-        std::process::exit(1)
-    }
-    fs::empty_trash(&store);
-    // (given, and it can't be: an error; the default: said, and not capped)
-    let cap = match memory {
-        Some(m) => m.map(|b| (b, true)),
-        None => machine_memory().map(|b| (b / 4 * 3, false)),
-    };
-    match cap {
-        None => say!("makerfs: the makers' memory isn't capped"),
-        Some((b, given)) => match can_cap(b) {
-            Ok(()) => {
-                fs.cap_memory(b);
-                say!(
-                    "makerfs: the makers, and all they run, can use {} of memory",
-                    bytes_text(b)
-                );
-            }
-            Err(why) if given => {
-                say!("makerfs: can't cap the makers' memory: {why}");
-                std::process::exit(1)
-            }
-            Err(why) => say!("makerfs: can't cap the makers' memory, so it isn't: {why}"),
-        },
-    }
-    match python_version(&python) {
-        Ok(v) => say!("makerfs: the makers' Python: {} ({v})", python.display()),
-        Err(why) => {
-            say!(
-                "makerfs: the makers' Python, {}, doesn't run: {why} (see makerfs.toml, python)",
-                python.display()
-            );
-            std::process::exit(2)
-        }
-    }
-    fs.makers_python(python);
-    fs.refresh(&refresh, refresh_all);
-    if let Err(e) = fs.write_state(index) {
-        say!("makerfs: the store's state: {e}");
-        std::process::exit(2)
-    }
-    fs.save();
+// (every worker's listener, for as long as we run)
+static LISTENERS: [AtomicI32; 1024] = [const { AtomicI32::new(-1) }; 1024];
 
-    // ^C and kill unmount (the session's threads inherit the mask); SIGUSR1
-    // (tools/mstop) does too, once what's being made is made
-    let mut signals: libc::sigset_t = unsafe { std::mem::zeroed() };
-    unsafe {
-        libc::sigemptyset(&mut signals);
-        libc::sigaddset(&mut signals, libc::SIGINT);
-        libc::sigaddset(&mut signals, libc::SIGTERM);
-        libc::sigaddset(&mut signals, libc::SIGUSR1);
-        libc::pthread_sigmask(libc::SIG_BLOCK, &signals, std::ptr::null_mut());
-    }
-
-    let mut config = fuser::Config::default();
-    config.mount_options = vec![
-        // (not DefaultPermissions: checking them, the kernel asks for the
-        // attributes of every directory on a path, each time: half of all
-        // requests. makerfs refuses what's refused itself, and only who
-        // mounted it gets in at all)
-        fuser::MountOption::FSName("makerfs".to_string()),
-    ];
-    // Requests are tasks, on a thread per core (see MakerFs::bg); a thread
-    // more, now and then, while one is busy with the disk (moving a
-    // product into the store). Made with ^C and kill blocked, as above.
-    let cores = std::thread::available_parallelism().map_or(8, |n| n.get());
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(cores)
-        .max_blocking_threads(cores)
-        .thread_name("makerfs")
-        .enable_all()
-        .build()
-        .unwrap_or_else(|e| {
-            say!("makerfs: {e}");
-            std::process::exit(1)
-        });
-    fs.start(rt.handle().clone());
-    let saver = fs.handle();
-    let last = fs.handle();
-    let session = match fuser::spawn_mount(fs, &mount, &config) {
-        Ok(s) => s,
-        Err(e) => {
-            say!(
-                "makerfs: mounting {}: {e}{}",
-                mount.display(),
-                mount_hint(&e)
-            );
-            std::process::exit(1)
+// cmd, run in dir. A process that's started has our listeners till it's its
+// program: if we're killed meanwhile, it would wait for ever for the answer
+// to its first call, having kept open what it's to come from. So it closes
+// them before that: chdir, which is a call, comes after. And it's a job's
+// leader, unless it's a forker (its children are).
+fn ours_in(cmd: &mut Command, dir: &Path, leader: bool) {
+    let dir = CString::new(dir.as_os_str().as_bytes()).unwrap_or_default();
+    let before = move || unsafe {
+        for fd in LISTENERS
+            .iter()
+            .map(|l| l.load(Ordering::Relaxed))
+            .filter(|fd| *fd >= 0)
+        {
+            libc::close(fd);
+        }
+        if leader && libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if libc::chdir(dir.as_ptr()) != 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(())
         }
     };
-    // (to tell the kernel a production's view is gone: see fs::view_ended)
-    last.notify_with(session.notifier());
-    if let Err(e) = write_meta(&ws, Some(&mount)) {
-        say!("makerfs: {}: {e}", ws.join(META).display());
-    }
-    say!("makerfs: serving at {}", mount.display());
-    // (a crash loses at most the last second: the next run produces it again)
+    unsafe { cmd.pre_exec(before) };
+}
+
+// a forker's answers, as events
+fn answers(slot: Slot, out: ChildStdout, events: Sender<Event>) {
+    std::thread::spawn(move || {
+        for line in BufReader::new(out).lines().map_while(Result::ok) {
+            let mut f = line.split_whitespace().map(|s| s.parse::<i64>());
+            if let (Some(Ok(tx)), Some(Ok(code))) = (f.next(), f.next()) {
+                let _ = events.send(Event::Reply(slot, tx as TxId, code as i32));
+            }
+        }
+    });
+}
+
+// a listener's reader (started by the supervisor, so unfiltered)
+fn reader(tx: Slot, fd: RawFd, events: Sender<Event>) {
     std::thread::spawn(move || {
         loop {
-            std::thread::sleep(std::time::Duration::from_secs(1));
-            saver.save();
-            // (and what kept it busy, if it was)
-            saver.report();
-        }
-    });
-    // until ^C or kill, or until it's unmounted from outside (fusermount3
-    // -u, umount): then the session has ended, and so does this. Or, after
-    // SIGUSR1, until nothing's been made for two seconds running (what a
-    // request from outside already in was making may go on to make
-    // something else: a moment to see it doesn't), new requests from
-    // outside refused meanwhile (see MakerFs::refused).
-    let wait = libc::timespec {
-        tv_sec: 1,
-        tv_nsec: 0,
-    };
-    let (mut draining, mut idle, mut said) = (false, 0, std::time::Instant::now());
-    loop {
-        let sig = unsafe { libc::sigtimedwait(&signals, std::ptr::null_mut(), &wait) };
-        if sig == libc::SIGUSR1 {
-            if !draining {
-                draining = true;
-                last.drain();
-                say!("makerfs: stopping once what's being made is made: refusing new requests");
-            }
-            continue;
-        }
-        if draining {
-            match last.producing() {
-                0 => idle += 1,
-                n => {
-                    idle = 0;
-                    if said.elapsed().as_secs() >= 10 {
-                        say!("makerfs: stopping: {n} still being made");
-                        said = std::time::Instant::now();
-                    }
+            let mut p = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            if unsafe { libc::poll(&mut p, 1, -1) } < 0 {
+                if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                    continue;
                 }
+                break;
             }
-            if idle >= 2 {
-                say!("makerfs: nothing being made: unmounting");
+            if p.revents & libc::POLLIN != 0 {
+                let mut n: seccomp_notif = unsafe { std::mem::zeroed() };
+                // (fails if the task's gone since: nothing to answer)
+                if unsafe { libc::ioctl(fd, libc::SECCOMP_IOCTL_NOTIF_RECV, &mut n) } == 0 {
+                    let _ = events.send(Event::Notif(tx, fd, n));
+                }
+            } else if p.revents & (libc::POLLHUP | libc::POLLERR) != 0 {
                 break;
             }
         }
-        if sig > 0 {
-            say!("makerfs: unmounting");
-            break;
+        let _ = events.send(Event::Hup(fd));
+    });
+}
+
+// answers a notification: 0 to let the call go on, else its error
+fn reply(fd: RawFd, id: u64, err: i32) {
+    let mut r: libc::seccomp_notif_resp = unsafe { std::mem::zeroed() };
+    r.id = id;
+    if err == 0 {
+        r.flags = libc::SECCOMP_USER_NOTIF_FLAG_CONTINUE as u32;
+    } else {
+        r.error = -err;
+    }
+    // (fails if the task's gone: nothing to do)
+    unsafe { libc::ioctl(fd, libc::SECCOMP_IOCTL_NOTIF_SEND, &r) };
+}
+
+// is the call still waiting? (its arguments read since are what it asked)
+fn valid(fd: RawFd, id: u64) -> bool {
+    unsafe { libc::ioctl(fd, libc::SECCOMP_IOCTL_NOTIF_ID_VALID, &id) == 0 }
+}
+
+// ---- the calls' paths
+
+fn read_mem(pid: u32, addr: u64, len: usize) -> Option<Vec<u8>> {
+    let f = fs::File::open(format!("/proc/{pid}/mem")).ok()?;
+    let mut buf = vec![0; len];
+    // (a short read where a page isn't mapped)
+    let n = f.read_at(&mut buf, addr).ok()?;
+    buf.truncate(n);
+    Some(buf)
+}
+
+// what a call does with its path: opens it to write, opens it, or neither
+// (a stat, an exec; an O_PATH, which can't be read by)
+#[derive(Clone, Copy, PartialEq)]
+enum Does {
+    Write,
+    Open,
+    Look,
+}
+
+// the path the call names, absolute, what it does with it, and whether
+// it follows it, if it's a link;
+// Some(None) for a call that names none of its own (an empty path, of
+// AT_EMPTY_PATH); None if it can't be read
+fn decode(n: &seccomp_notif) -> Option<Option<(PathBuf, Does, bool)>> {
+    let (a, pid) = (n.data.args, n.pid);
+    let nofollow = match n.data.nr as c_long {
+        libc::SYS_lstat | libc::SYS_readlink | libc::SYS_readlinkat => true,
+        libc::SYS_newfstatat | libc::SYS_faccessat2 => a[3] as i32 & libc::AT_SYMLINK_NOFOLLOW != 0,
+        libc::SYS_statx => a[2] as i32 & libc::AT_SYMLINK_NOFOLLOW != 0,
+        libc::SYS_open => a[1] as i32 & libc::O_NOFOLLOW != 0,
+        libc::SYS_openat => a[2] as i32 & libc::O_NOFOLLOW != 0,
+        _ => false,
+    };
+    let (dirfd, ptr, flags) = match n.data.nr as c_long {
+        libc::SYS_openat => (a[0] as i32, a[1], Some(a[2])),
+        libc::SYS_openat2 => {
+            // (struct open_how's first field: its flags)
+            let how = read_mem(pid, a[2], 8)?;
+            (
+                a[0] as i32,
+                a[1],
+                Some(u64::from_ne_bytes(how.try_into().ok()?)),
+            )
         }
-        if session.guard.is_finished() {
-            say!("makerfs: unmounted");
-            break;
+        libc::SYS_newfstatat
+        | libc::SYS_statx
+        | libc::SYS_faccessat
+        | libc::SYS_faccessat2
+        | libc::SYS_execveat
+        | libc::SYS_readlinkat => (a[0] as i32, a[1], None),
+        libc::SYS_open => (libc::AT_FDCWD, a[0], Some(a[1])),
+        libc::SYS_creat => (libc::AT_FDCWD, a[0], Some(libc::O_WRONLY as u64)),
+        // (stat, lstat, access, execve, chdir, readlink)
+        _ => (libc::AT_FDCWD, a[0], None),
+    };
+    let does = match flags.map(|f| f as i32) {
+        Some(f) if f & libc::O_PATH != 0 => Does::Look,
+        Some(f) if f & (libc::O_WRONLY | libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC) != 0 => {
+            Does::Write
+        }
+        Some(_) => Does::Open,
+        None => Does::Look,
+    };
+    let mut raw = read_mem(pid, ptr, libc::PATH_MAX as usize)?;
+    raw.truncate(raw.iter().position(|b| *b == 0)?);
+    if raw.is_empty() {
+        return Some(None);
+    }
+    let raw = Path::new(OsStr::from_bytes(&raw));
+    let base = if raw.is_absolute() {
+        PathBuf::new()
+    } else if dirfd == libc::AT_FDCWD {
+        fs::read_link(format!("/proc/{pid}/cwd")).ok()?
+    } else {
+        fs::read_link(format!("/proc/{pid}/fd/{dirfd}")).ok()?
+    };
+    Some(Some((normalize(&base.join(raw)), does, !nofollow)))
+}
+
+// (lexically: a symlink's `..` isn't followed)
+fn normalize(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir => {}
+            c => out.push(c),
         }
     }
-    last.stopping();
-    drop(session);
-    detach(&mount);
-    last.finish();
-    // (unmounted, and saved: a clean shut down's mark; still mounted
-    // (detach couldn't), it's left saying so)
-    if !mounted(&mount)
-        && let Err(e) = write_meta(&ws, None)
+    out
+}
+
+// tid's process group (None: it's gone)
+fn group(tid: i32) -> Option<i32> {
+    let g = unsafe { libc::getpgid(tid) };
+    (g >= 0).then_some(g)
+}
+
+// tid's process's parent
+fn parent(tid: i32) -> Option<i32> {
+    let s = fs::read_to_string(format!("/proc/{tid}/stat")).ok()?;
+    // (PID (COMM) STATE PPID ...: COMM may have anything in it)
+    s[s.rfind(')')? + 1..]
+        .split_whitespace()
+        .nth(1)?
+        .parse()
+        .ok()
+}
+
+// the children of one of our threads (those it started; the main thread,
+// which starts none, has the orphans we're given)
+fn children(thread: i32) -> Vec<i32> {
+    let s = fs::read_to_string(format!("/proc/self/task/{thread}/children")).unwrap_or_default();
+    s.split_whitespace()
+        .filter_map(|p| p.parse().ok())
+        .collect()
+}
+
+// ends what jobs that are done left running (killed, one's children become
+// ours: so till there are none)
+fn reap() {
+    loop {
+        let left = children(std::process::id() as i32);
+        if left.is_empty() {
+            return;
+        }
+        for &p in &left {
+            unsafe { libc::kill(p, libc::SIGKILL) };
+        }
+        for p in left {
+            unsafe { libc::waitpid(p, std::ptr::null_mut(), 0) };
+        }
+    }
+}
+
+// a read of a directory's names is kept as one of DIR/(listing)
+const LISTING: &str = "(listing)";
+// and of where a link points, as one of LINK/(link)
+const LINK: &str = "(link)";
+
+// the version of what's read: a file's, its inode, size and mtime; a
+// directory's, only that it is one; a listing's, its names; or "absent" (a
+// placeholder is too: what it's for isn't made)
+fn stamp(p: &Path) -> String {
+    if p.file_name() == Some(OsStr::new(LINK)) {
+        let to = p.parent().and_then(|l| fs::read_link(l).ok());
+        return to.map_or("absent".to_string(), |t| {
+            format!("link:{}", t.display().to_string().replace(' ', "\\s"))
+        });
+    }
+    if p.file_name() == Some(OsStr::new(LISTING)) {
+        let Some(mut names) = p.parent().and_then(entries) else {
+            return "absent".to_string();
+        };
+        names.retain(|n| n != ".makerfs");
+        let mut h = std::hash::DefaultHasher::new();
+        std::hash::Hash::hash(&names, &mut h);
+        return format!("names:{:016x}", std::hash::Hasher::finish(&h));
+    }
+    match fs::metadata(p) {
+        Ok(m) if is_placeholder(&m) => "absent".to_string(),
+        Ok(m) if m.is_dir() => "dir".to_string(),
+        Ok(m) => format!(
+            "{}:{}:{}.{:09}",
+            m.ino(),
+            m.size(),
+            m.mtime(),
+            m.mtime_nsec()
+        ),
+        _ => "absent".to_string(),
+    }
+}
+
+// a product's stamp: a directory's is when it was put there (nothing in it
+// changes after)
+fn made(p: &Path) -> String {
+    match fs::metadata(p) {
+        Ok(m) if m.is_dir() && !is_placeholder(&m) => {
+            format!("{}:{}.{:09}", m.ino(), m.mtime(), m.mtime_nsec())
+        }
+        _ => stamp(p),
+    }
+}
+
+// (sorted)
+fn entries(d: &Path) -> Option<Vec<OsString>> {
+    let mut names: Vec<OsString> = fs::read_dir(d)
+        .ok()?
+        .flatten()
+        .map(|e| e.file_name())
+        .collect();
+    names.sort();
+    Some(names)
+}
+
+// (a file's, or a directory's)
+fn is_placeholder(m: &fs::Metadata) -> bool {
+    (m.is_dir() || m.is_file() && m.size() == 0) && m.mode() & 0o777 == 0
+}
+
+// removes what's at p, if anything is, and all below it
+fn remove(p: &Path) -> std::io::Result<()> {
+    if !fs::symlink_metadata(p).is_ok_and(|m| m.is_dir()) {
+        return fs::remove_file(p);
+    }
+    // (an empty one first: a placeholder can't be listed)
+    if fs::remove_dir(p).is_ok() {
+        return Ok(());
+    }
+    for n in fs::read_dir(p)? {
+        remove(&n?.path())?;
+    }
+    fs::remove_dir(p)
+}
+
+// are a and b the same, but for their times?
+fn same(a: &Path, b: &Path) -> bool {
+    let (Ok(m), Ok(n)) = (fs::symlink_metadata(a), fs::symlink_metadata(b)) else {
+        return false;
+    };
+    if m.mode() != n.mode() {
+        return false;
+    }
+    if m.is_symlink() {
+        return fs::read_link(a).ok() == fs::read_link(b).ok();
+    }
+    if m.is_dir() {
+        let (Some(names), Some(others)) = (entries(a), entries(b)) else {
+            return false;
+        };
+        return names == others && names.iter().all(|n| same(&a.join(n), &b.join(n)));
+    }
+    m.size() == n.size() && fs::read(a).is_ok_and(|x| fs::read(b).is_ok_and(|y| x == y))
+}
+
+// a list's names (a directory's less its /)
+fn lines(p: &Path) -> Vec<OsString> {
+    let text = fs::read(p).unwrap_or_default();
+    let text = text.strip_suffix(b"\n").unwrap_or(&text);
+    if text.is_empty() {
+        return Vec::new();
+    }
+    text.split(|b| *b == b'\n')
+        .map(|n| OsStr::from_bytes(n.strip_suffix(b"/").unwrap_or(n)).to_os_string())
+        .collect()
+}
+
+fn is_template(name: &OsStr) -> bool {
+    name.as_bytes().starts_with(b"<") && name.as_bytes().ends_with(b">")
+}
+
+// has d a maker that makes things? (or one only for being a template)
+fn makes(d: &Path) -> bool {
+    d.join("(maker)/maker.py").exists() || d.join("(maker)/make").exists()
+}
+
+// (a name that can't be a product's, or an instance's)
+fn hidden(n: &OsStr) -> bool {
+    n.as_bytes().first().is_none_or(|b| b".(<".contains(b))
+}
+
+// is d an instance of a template? (made by us, not by people: its maker's
+// a link to its template's)
+fn is_instance(d: &Path) -> bool {
+    fs::read_link(d.join("(maker)")).is_ok_and(|l| l.starts_with(".."))
+}
+
+// do people make d's template t's instances?
+fn by_mkdir(d: &Path, t: &OsStr) -> bool {
+    d.join(t).join("(maker)/mkdir").exists()
+}
+
+// makes d (or brings it up to date) an instance: what's in the template is
+// at up, from d. Its directories are d's own, as what's made in them is
+// d's; its files, makers and templates are links.
+fn instantiate(template: &Path, d: &Path, up: &Path) -> std::io::Result<()> {
+    if !d.is_dir() {
+        fs::create_dir(d)?;
+    }
+    for n in entries(template).unwrap_or_default() {
+        let (from, to, link) = (template.join(&n), d.join(&n), up.join(&n));
+        if from.is_dir() && n != "(maker)" && !is_template(&n) {
+            instantiate(&from, &to, &Path::new("..").join(up).join(&n))?;
+        } else if fs::read_link(&to).ok().as_ref() != Some(&link) {
+            let _ = fs::remove_file(&to);
+            symlink(&link, &to)?;
+        }
+    }
+    // (what's gone from the template)
+    for n in entries(d).unwrap_or_default() {
+        let to = d.join(&n);
+        if fs::symlink_metadata(&to).is_ok_and(|m| m.is_symlink()) && !to.exists() {
+            fs::remove_file(&to)?;
+        }
+    }
+    Ok(())
+}
+
+// ---- the supervisor
+//
+// What to do is the core's to say (src/verified_core.rs): what's
+// fresh, what to bring up to date first, what to wait for, what's a cycle.
+// Here is what it can't know: what paths are, and what's in the files.
+
+// a unit of the core's: something that's read, and has a version
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum Key {
+    // a path as people left it: a file, or a directory's being one, or
+    // DIR/(listing), or LINK/(link)
+    Source(PathBuf),
+    // what a maker makes: at its path, or a list (see list)
+    Product(PathBuf),
+    // whether a directory is an instance, as its template's maker lists
+    // them: so what's in one isn't made again when another comes or goes
+    Instance(PathBuf),
+    // a maker.py, loaded, by its (maker)'s directory: what the loading read
+    Loaded(PathBuf),
+}
+
+impl Key {
+    fn parts(&self) -> (char, &Path) {
+        match self {
+            Key::Source(p) => ('S', p),
+            Key::Product(p) => ('P', p),
+            Key::Instance(p) => ('I', p),
+            Key::Loaded(p) => ('L', p),
+        }
+    }
+}
+
+// who reads: a production, or None, CMD (nothing's recorded)
+type By = Option<TxId>;
+
+// a call, to answer
+struct Call {
+    by: By,
+    fd: RawFd,
+    id: u64,
+    path: PathBuf,
+    does: Does,
+    // (a link at its end too)
+    follow: bool,
+    // (or not to be recorded)
+    quiet: bool,
+}
+
+// what's wanted, once a unit's up to date. It's begun again from the top: what
+// was found before is found again, at once
+enum Then {
+    Call(Call),
+    // a production, to start
+    Start(TxId),
+}
+
+// why something can't go on: a unit isn't up to date (bring it, and try
+// again), or it's an error
+enum Stop {
+    For(UnitId),
+    Fail(i32),
+}
+
+// a unit to bring up to date: the last of `stack`, which is for the one
+// before it, ...
+struct Ask {
+    by: By,
+    stack: Vec<UnitId>,
+    then: Then,
+}
+
+enum Todo {
+    Bring(Ask),
+    Then(Then),
+}
+
+// a production that's running
+struct Work {
+    unit: UnitId,
+    out: PathBuf,
+}
+
+// what a worker's doing
+enum Use {
+    Idle,
+    Cmd,
+    Job(TxId),
+    Forker,
+}
+
+struct SlotState {
+    jobs: Sender<Job>,
+    now: Use,
+    // (its thread; and the process it's started, once it's made a call)
+    thread: i32,
+    leader: Option<i32>,
+}
+
+impl SlotState {
+    // is g the group of the process its thread has started?
+    fn leads(&mut self, g: i32) -> bool {
+        if self.leader.is_none() && children(self.thread).contains(&g) {
+            self.leader = Some(g);
+        }
+        self.leader == Some(g)
+    }
+
+    // is tid, whose group is g, of its job?
+    fn has(&mut self, tid: i32, g: i32) -> bool {
+        let (mut cur, mut g) = (tid, g);
+        loop {
+            if self.leads(g) {
+                return true;
+            }
+            match parent(cur) {
+                // (its parent's us: left over from another)
+                Some(p) if p > 1 && p != std::process::id() as i32 => cur = p,
+                _ => return false,
+            }
+            match group(cur) {
+                Some(of) => g = of,
+                None => return false,
+            }
+        }
+    }
+}
+
+// a maker.py's process (fork.py), which loads it, then forks a child for
+// each product: a job. A job is a line on its stdin (see fork.py); it's
+// done when "TX CODE" is on its stdout. They share a listener, so a call is
+// its process's group's job's; the child makes the group, and says which
+// job it is, by asking for MAKERFS_JOB/TX (a marker: the answer's ENOENT),
+// before it runs any of the maker's code. What runs in a group of its own
+// (timeout's commands do) is its parent's job's, or its parent's...
+//
+// Loading it is a production, of a unit of its own, that every job of its
+// reads: when any of what it read changes, the forker's retired (its stdin's
+// closed once it has no job), and a new one loads it for what comes next.
+struct Forker {
+    dir: PathBuf,
+    // (its loading, if that's a production: not if it's up to date, and
+    // only its process is wanted)
+    loading: By,
+    stdin: Option<ChildStdin>,
+    // (jobs for it before it's up)
+    queued: Vec<Vec<u8>>,
+    // (its children's groups)
+    groups: HashMap<i32, TxId>,
+    jobs: HashSet<TxId>,
+    retiring: bool,
+}
+
+impl Forker {
+    // whose read a call of tid's is, if it isn't in the forker's own group
+    // (None: left over from a job that's done)
+    fn job_of(&self, tid: i32, g: i32) -> Option<By> {
+        let (mut cur, mut g) = (tid, g);
+        loop {
+            if let Some(&tx) = self.groups.get(&g) {
+                return Some(Some(tx));
+            }
+            cur = parent(cur)?;
+            // (an orphan of a job that's done: its parent's us)
+            if cur <= 1 || cur == std::process::id() as i32 {
+                return None;
+            }
+            g = group(cur)?;
+        }
+    }
+}
+
+struct Sup {
+    tree: PathBuf,
+    own: PathBuf,
+    trace: bool,
+    // (a maker's maker.py, if it has one, rather than its make)
+    fork: bool,
+    core: Core,
+    ids: HashMap<Key, UnitId>,
+    // (by unit: what it is; what's there, as its version is of it (see
+    // stamp); whether the file has it so)
+    keys: Vec<Key>,
+    stamps: Vec<String>,
+    saved: Vec<bool>,
+    // (TREE/.makerfs/deps, to append to)
+    file: fs::File,
+    works: HashMap<TxId, Work>,
+    // (what waits for a production)
+    parked: HashMap<TxId, Vec<Ask>>,
+    // (given an answer that isn't one, EDEADLK: never committed)
+    unwell: HashSet<TxId>,
+    // (what to go on with, before the next event)
+    todo: Vec<Todo>,
+    events: Sender<Event>,
+    slots: Vec<SlotState>,
+    idle: Vec<Slot>,
+    forkers: HashMap<Slot, Forker>,
+    // (the forker a maker's directory's jobs go to)
+    forking: HashMap<PathBuf, Slot>,
+    // (the processes calls are refused from, once said)
+    refused: HashSet<u32>,
+    // (each directory's template, as of its mtime)
+    templates: HashMap<PathBuf, ((i64, i64), Option<OsString>)>,
+    // (the instances brought up to date with their templates)
+    renewed: HashSet<PathBuf>,
+    looked: HashSet<UnitId>,
+    // (the directories we've put names in, or taken some away, since
+    // they were last listed)
+    filled: HashSet<PathBuf>,
+    made: HashSet<UnitId>,
+    same: usize,
+}
+
+impl Sup {
+    fn rel<'a>(&self, p: &'a Path) -> &'a Path {
+        p.strip_prefix(&self.tree).unwrap_or(p)
+    }
+
+    // ---- units
+
+    fn unit(&mut self, key: Key) -> UnitId {
+        if let Some(&u) = self.ids.get(&key) {
+            return u;
+        }
+        let (u, stamp) = match &key {
+            Key::Source(p) => {
+                let s = stamp(p);
+                (self.core.add_source(s != "absent"), s)
+            }
+            _ => (self.core.add_product(), "absent".to_string()),
+        };
+        self.add(key, stamp, false);
+        u
+    }
+
+    fn add(&mut self, key: Key, stamp: String, saved: bool) {
+        self.ids.insert(key.clone(), self.keys.len());
+        self.keys.push(key);
+        self.stamps.push(stamp);
+        self.saved.push(saved);
+    }
+
+    // sees whether u's as the core has it: a source that's changed, or a
+    // product that's gone (someone removed it)
+    fn look(&mut self, u: UnitId) {
+        match &self.keys[u] {
+            Key::Source(p) => {
+                let now = stamp(p);
+                if now != self.stamps[u] {
+                    self.core.source_changed(u, now != "absent");
+                    self.stamps[u] = now;
+                    self.saved[u] = false;
+                }
+            }
+            Key::Product(p) => {
+                let there = self.core.units[u].status == Status::Done
+                    && self.core.units[u].version != ABSENT;
+                if there && stamp(p) == "absent" {
+                    self.core.forget(u);
+                }
+            }
+            Key::Instance(_) | Key::Loaded(_) => {}
+        }
+    }
+
+    // looks at u, and, the first time, at all it read, and what that read...
+    // (A maker's loading, every time, as it's read by each of its jobs.) Not
+    // at a source each time it's read: one that a maker reads and writes
+    // too would have what it makes out of date as soon as it's made, and
+    // made for ever. It's read as it was, then: the next run sees that it's
+    // changed. (But for one that wasn't there: a directory just made.)
+    fn look_into(&mut self, u: UnitId) {
+        let mut at = vec![u];
+        while let Some(v) = at.pop() {
+            let source = matches!(self.keys[v], Key::Source(_));
+            if !source || v != u || !self.looked.contains(&v) || self.stamps[v] == "absent" {
+                self.look(v);
+            }
+            if self.looked.insert(v) || matches!(self.keys[v], Key::Loaded(_)) {
+                at.extend(self.core.units[v].deps.iter().map(|d| d.unit));
+            }
+        }
+    }
+
+    // reads a unit, if it's up to date: for `by`, recorded if `record`
+    fn read(&mut self, key: Key, by: By, record: bool) -> Result<(), Stop> {
+        let u = self.unit(key);
+        self.look_into(u);
+        let fuel = self.core.units.len();
+        if !matches!(self.core.check(u, fuel), Check::Fresh(_) | Check::Failed(_)) {
+            return Err(Stop::For(u));
+        }
+        match if record {
+            self.core.demand(u, by)
+        } else {
+            self.core.refresh(u, by)
+        } {
+            Demand::Ready(ABSENT) => Err(Stop::Fail(libc::ENOENT)),
+            Demand::Ready(_) => Ok(()),
+            _ => Err(Stop::Fail(libc::EIO)),
+        }
+    }
+
+    // a source: there or not, it's the kernel that says
+    fn read_source(&mut self, p: PathBuf, by: By, record: bool) {
+        let _ = self.read(Key::Source(p), by, record);
+    }
+
+    // brings what's asked for up to date, then goes on with what it's for
+    fn bring(&mut self, mut a: Ask) {
+        while let Some(&u) = a.stack.last() {
+            self.look(u);
+            match self.core.refresh(u, a.by) {
+                Demand::Ready(_) | Demand::Failed => {
+                    a.stack.pop();
+                }
+                Demand::Refresh(d) => a.stack.push(d),
+                Demand::Wait(t) => return self.parked.entry(t).or_default().push(a),
+                Demand::Produce(t) => {
+                    self.parked.entry(t).or_default().push(a);
+                    let out = self.own.join("tmp").join(t.to_string());
+                    let _ = remove(&out);
+                    self.works.insert(t, Work { unit: u, out });
+                    return self.start(t);
+                }
+                Demand::Deadlock => {
+                    // (u waits for `by`; but if it's only for what was read
+                    // last time that it's wanted, that may be read no more:
+                    // make what read it, and see)
+                    a.stack.pop();
+                    match a.stack.last() {
+                        Some(&v)
+                            if matches!(
+                                self.core.units[v].status,
+                                Status::Done | Status::Failed
+                            ) =>
+                        {
+                            self.core.forget(v)
+                        }
+                        _ => return self.interrupt(a),
+                    }
+                }
+            }
+        }
+        self.todo.push(Todo::Then(a.then));
+    }
+
+    // it can't be had, for now: whoever asked gets EDEADLK, and if it's a
+    // production, it's not one to keep
+    fn interrupt(&mut self, a: Ask) {
+        self.unwell.extend(a.by);
+        match a.then {
+            Then::Call(c) => reply(c.fd, c.id, libc::EDEADLK),
+            Then::Start(t) => self.job_done(t, -1),
+        }
+    }
+
+    fn go_on(&mut self) {
+        while let Some(t) = self.todo.pop() {
+            match t {
+                Todo::Bring(a) => self.bring(a),
+                Todo::Then(Then::Call(c)) => self.call(c),
+                Todo::Then(Then::Start(t)) => self.start(t),
+            }
+        }
+    }
+
+    // t's done: what waits for it asks again (or, if it was interrupted, is
+    // too)
+    fn done(&mut self, t: TxId, interrupted: bool) {
+        for a in self.parked.remove(&t).unwrap_or_default() {
+            self.core.done_waiting(a.by, t);
+            if interrupted {
+                self.interrupt(a)
+            } else {
+                self.todo.push(Todo::Bring(a))
+            }
+        }
+    }
+
+    // ---- paths
+
+    // what dir d's maker makes ("names"), or which instances of its template
+    // d has ("instances"): a product of the maker's, kept in .makerfs, a name
+    // a line
+    fn list(&self, d: &Path, which: &str) -> PathBuf {
+        self.own
+            .join("lists")
+            .join(self.rel(d))
+            .join(format!("({which})"))
+    }
+
+    // of a list: its directory, and which
+    fn listed(&self, p: &Path) -> Option<(PathBuf, &'static str)> {
+        let p = p.strip_prefix(self.own.join("lists")).ok()?;
+        let which = if p.file_name()? == "(names)" {
+            "names"
+        } else {
+            "instances"
+        };
+        Some((self.tree.join(p.parent()?), which))
+    }
+
+    // where an instance that's no longer listed is kept, with all that's in
+    // it, in case it is again
+    fn aside(&self, d: &Path) -> PathBuf {
+        self.own.join("aside").join(self.rel(d))
+    }
+
+    fn template(&mut self, d: &Path) -> Option<OsString> {
+        let m = fs::metadata(d).ok()?;
+        let at = (m.mtime(), m.mtime_nsec());
+        if let Some((t, name)) = self.templates.get(d)
+            && *t == at
+        {
+            return name.clone();
+        }
+        let name = entries(d)?
+            .into_iter()
+            .find(|n| is_template(n) && d.join(n).join("(maker)").is_dir());
+        self.templates.insert(d.to_path_buf(), (at, name.clone()));
+        name
+    }
+
+    // is what's at p a product, as we put it there?
+    fn ours(&self, p: &Path) -> bool {
+        self.ids
+            .get(&Key::Product(p.to_path_buf()))
+            .is_some_and(|&u| self.stamps[u] != "absent")
+    }
+
+    // the product p is, or is in, if it is: what people put somewhere comes
+    // first, then its template's instances, then its maker's
+    fn product(&mut self, p: &Path, by: By, record: bool) -> Result<Option<PathBuf>, Stop> {
+        let rel = self.rel(p).to_path_buf();
+        // (a maker's own, and a template as itself, are just files)
+        if rel.iter().any(|c| c == "(maker)" || is_template(c)) {
+            return Ok(None);
+        }
+        let mut d = self.tree.clone();
+        for c in rel.iter() {
+            let child = d.join(c);
+            let there = fs::symlink_metadata(&child).ok();
+            let ours = there.as_ref().is_none_or(is_placeholder) || self.ours(&child);
+            if let Some(t) = self.template(&d).filter(|_| !hidden(c)) {
+                if by_mkdir(&d, &t) {
+                    if !ours && there.is_some_and(|m| m.is_dir()) {
+                        self.renew(&d, &t, &child);
+                    }
+                } else if ours || is_instance(&child) {
+                    match self.read(Key::Instance(child.clone()), by, record) {
+                        Ok(()) => self.renew(&d, &t, &child),
+                        Err(Stop::Fail(libc::ENOENT)) => {}
+                        Err(stop) => return Err(stop),
+                    }
+                }
+            }
+            if ours && makes(&d) && !is_instance(&child) {
+                return Ok(Some(child));
+            }
+            if !child.is_dir() {
+                return Ok(None);
+            }
+            d = child;
+        }
+        Ok(None)
+    }
+
+    // what's needed to list d: its instances there, and, for what its
+    // maker makes, placeholders
+    fn fill(&mut self, d: &Path, by: By, record: bool) -> Result<(), Stop> {
+        if self.rel(d).iter().any(|c| c == "(maker)" || is_template(c)) {
+            return Ok(());
+        }
+        if let Some(t) = self.template(d).filter(|t| !by_mkdir(d, t)) {
+            let l = self.list(d, "instances");
+            self.read(Key::Product(l.clone()), by, record)?;
+            let names = lines(&l);
+            for n in entries(d).unwrap_or_default() {
+                if !names.contains(&n) && is_instance(&d.join(&n)) {
+                    self.put_aside(&d.join(&n));
+                }
+            }
+            for n in names {
+                let i = d.join(n);
+                if fs::symlink_metadata(&i).is_err() || is_instance(&i) {
+                    self.renew(d, &t, &i);
+                }
+            }
+        }
+        if makes(d) {
+            let l = self.list(d, "names");
+            self.read(Key::Product(l.clone()), by, record)?;
+            for n in lines(&l) {
+                self.unmade(&d.join(n));
+            }
+        }
+        Ok(())
+    }
+
+    // instance i of d's template t, made, or brought up to date (once)
+    fn renew(&mut self, d: &Path, t: &OsStr, i: &Path) {
+        if self.renewed.contains(i) && is_instance(i) {
+            return;
+        }
+        if fs::symlink_metadata(i).is_err() {
+            self.filled.insert(d.to_path_buf());
+            let _ = fs::rename(self.aside(i), i);
+        }
+        if let Err(e) = instantiate(&d.join(t), i, &Path::new("..").join(t)) {
+            die(&format!("instance {}: {e}", self.rel(i).display()));
+        }
+        self.renewed.insert(i.to_path_buf());
+    }
+
+    fn put_aside(&mut self, i: &Path) {
+        let aside = self.aside(i);
+        let _ = remove(&aside);
+        let to = aside.parent().unwrap_or(&self.own);
+        if let Err(e) = fs::create_dir_all(to).and_then(|_| fs::rename(i, &aside)) {
+            die(&format!("putting {} aside: {e}", self.rel(i).display()));
+        }
+        self.filled.extend(i.parent().map(Path::to_path_buf));
+        self.renewed.retain(|r| !r.starts_with(i));
+    }
+
+    // p, if there's nothing there but its maker lists it, has a placeholder
+    fn unmade(&mut self, p: &Path) {
+        let Some((d, n)) = p.parent().zip(p.file_name()) else {
+            return;
+        };
+        if fs::symlink_metadata(p).is_ok() {
+            return;
+        }
+        let names = fs::read(self.list(d, "names")).unwrap_or_default();
+        let listed = |l: &[u8]| names.split(|b| *b == b'\n').any(|n| n == l);
+        let made = if listed(n.as_bytes()) {
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o000)
+                .open(p)
+                .map(|_| ())
+        } else if listed(&[n.as_bytes(), b"/"].concat()) {
+            fs::DirBuilder::new().mode(0o000).create(p)
+        } else {
+            return;
+        };
+        self.filled.insert(d.to_path_buf());
+        if let Err(e) = made {
+            die(&format!("{}: {e}", p.display()));
+        }
+    }
+
+    // the first link on the way to p (or p, if it's to be followed), but
+    // ours to a template: it, and where p is by it
+    fn link(&self, p: &Path, follow: bool) -> Option<(PathBuf, PathBuf)> {
+        let rel = p.strip_prefix(&self.tree).ok()?;
+        let mut at = self.tree.clone();
+        let mut parts = rel.iter();
+        while let Some(c) = parts.next() {
+            at.push(c);
+            let rest = parts.as_path();
+            if rest.as_os_str().is_empty() && !follow {
+                return None;
+            }
+            let Ok(to) = fs::read_link(&at) else { continue };
+            if to.iter().any(is_template) {
+                return None;
+            }
+            let to = normalize(&at.parent()?.join(to).join(rest));
+            return Some((at, to));
+        }
+        None
+    }
+
+    // ---- calls
+
+    fn on_notif(&mut self, slot: Slot, fd: RawFd, n: seccomp_notif) {
+        let (tid, state) = (n.pid as i32, &mut self.slots[slot]);
+        if tid == state.thread {
+            // (the worker itself, starting a job: /dev/null)
+            return reply(fd, n.id, 0);
+        }
+        let by = group(tid).and_then(|g| match state.now {
+            Use::Cmd => Some(None),
+            Use::Job(t) => state.has(tid, g).then_some(Some(t)),
+            Use::Forker => {
+                let f = self.forkers.get(&slot)?;
+                if state.leads(g) {
+                    Some(f.loading)
+                } else {
+                    f.job_of(tid, g)
+                }
+            }
+            Use::Idle => None,
+        });
+        let (mut path, does, follow) = match decode(&n) {
+            Some(Some(call)) => call,
+            Some(None) => return reply(fd, n.id, 0),
+            None => {
+                // (rather than let a read go by untracked)
+                if valid(fd, n.id) {
+                    eprintln!(
+                        "makerfs: a call from {} whose path can't be read: refused",
+                        n.pid
+                    );
+                    reply(fd, n.id, libc::EPERM);
+                }
+                return;
+            }
+        };
+        if !valid(fd, n.id) {
+            return;
+        }
+        // (a forker's child saying which job it is)
+        if let Ok(rest) = path.strip_prefix(self.own.join("job")) {
+            if let (Some(f), Ok(tx), Some(g)) = (
+                self.forkers.get_mut(&slot),
+                rest.to_string_lossy().parse(),
+                group(n.pid as i32),
+            ) && f.jobs.contains(&tx)
+            {
+                f.groups.insert(g, tx);
+            }
+            return reply(fd, n.id, libc::ENOENT);
+        }
+        let Some(by) = by else {
+            // (left over from a job that's done: whose read would it be?)
+            if self.refused.insert(n.pid) {
+                eprintln!("makerfs: calls from {}, of no job: refused", n.pid);
+            }
+            return reply(fd, n.id, libc::EPERM);
+        };
+        let plain = path
+            .strip_prefix(self.own.join("unrecorded"))
+            .map(|p| self.tree.join(p))
+            .ok();
+        let quiet = plain.is_some();
+        path = plain.unwrap_or(path);
+        self.call(Call {
+            by,
+            fd,
+            id: n.id,
+            path,
+            does,
+            follow,
+            quiet,
+        })
+    }
+
+    fn call(&mut self, c: Call) {
+        // (its production's over: no one's waiting for the answer)
+        if c.by.is_some_and(|t| !self.works.contains_key(&t)) {
+            return;
+        }
+        match self.walk(&c) {
+            Ok(()) => reply(c.fd, c.id, 0),
+            Err(Stop::Fail(err)) => reply(c.fd, c.id, err),
+            Err(Stop::For(u)) => self.bring(Ask {
+                by: c.by,
+                stack: vec![u],
+                then: Then::Call(c),
+            }),
+        }
+    }
+
+    // c's reads, through any links
+    fn walk(&mut self, c: &Call) -> Result<(), Stop> {
+        let (by, record) = (c.by, !c.quiet);
+        let mut path = c.path.clone();
+        for _ in 0..40 {
+            if !path.starts_with(&self.tree) || path.starts_with(&self.own) {
+                return Ok(());
+            }
+            let product = self.product(&path, by, record)?;
+            let made = product.is_some();
+            if let Some(p) = product {
+                if c.does == Does::Write {
+                    return Err(Stop::Fail(libc::EROFS));
+                }
+                self.read(Key::Product(p), by, record)?;
+            }
+            if let Some((at, to)) = self.link(&path, c.follow) {
+                if !made {
+                    self.read_source(at.join(LINK), by, record);
+                }
+                path = to;
+                continue;
+            }
+            if made || c.does == Does::Write {
+                return Ok(());
+            }
+            if c.does == Does::Open && path.is_dir() {
+                self.fill(&path, by, record)?;
+                if self.filled.remove(&path) {
+                    let u = self.unit(Key::Source(path.join(LISTING)));
+                    self.look(u);
+                }
+                path.push(LISTING);
+            }
+            self.read_source(path, by, record);
+            return Ok(());
+        }
+        Err(Stop::Fail(libc::ELOOP))
+    }
+
+    // ---- productions
+
+    // what names a maker's given: $NAME for each template d's in an
+    // instance of
+    fn vars(&self, d: &Path) -> Vec<(OsString, OsString)> {
+        let mut vars = Vec::new();
+        for i in d.ancestors().take_while(|i| **i != *self.tree) {
+            if let (Ok(l), Some(n)) = (fs::read_link(i.join("(maker)")), i.file_name())
+                && let Some(t) = l.iter().nth(1).filter(|t| is_template(t))
+            {
+                let t = &t.as_bytes()[1..t.len() - 1];
+                vars.push((OsStr::from_bytes(t).to_os_string(), n.to_os_string()));
+            }
+        }
+        vars
+    }
+
+    // starts t, if what it needs first is up to date
+    fn start(&mut self, t: TxId) {
+        let Some(w) = self.works.get(&t) else { return };
+        let started = match self.keys[w.unit].clone() {
+            Key::Product(p) => self.start_job(t, &p),
+            Key::Instance(i) => self.start_instance(t, &i),
+            Key::Loaded(dir) => {
+                if let Some(&s) = self.forking.get(&dir) {
+                    if self.trace {
+                        eprintln!("makerfs: reload {}", self.rel(&dir).display());
+                    }
+                    self.retire(s);
+                }
+                self.forker(&dir, Some(t));
+                Ok(())
+            }
+            Key::Source(_) => Err(Stop::Fail(libc::EIO)),
+        };
+        match started {
+            Ok(()) => {}
+            Err(Stop::For(u)) => self.bring(Ask {
+                by: Some(t),
+                stack: vec![u],
+                then: Then::Start(t),
+            }),
+            Err(Stop::Fail(_)) => self.job_done(t, -1),
+        }
+    }
+
+    fn start_instance(&mut self, t: TxId, i: &Path) -> Result<(), Stop> {
+        let l = self.list(i.parent().unwrap_or(&self.tree), "instances");
+        self.read(Key::Product(l.clone()), Some(t), true)?;
+        let is = i
+            .file_name()
+            .is_some_and(|n| lines(&l).iter().any(|l| l == n));
+        if !is && is_instance(i) {
+            self.put_aside(i);
+        }
+        self.works.remove(&t);
+        self.commit(
+            t,
+            is != self.is_there(t),
+            is,
+            if is { "instance" } else { "absent" }.to_string(),
+        );
+        self.done(t, false);
+        Ok(())
+    }
+
+    fn start_job(&mut self, t: TxId, p: &Path) -> Result<(), Stop> {
+        // (asked for by what read it last time, perhaps: its instance may
+        // have to be put back first, or have gone, and it with it)
+        let list = self.listed(p);
+        let at = list.as_ref().map_or(p, |(d, _)| d).to_path_buf();
+        let is = self.product(&at, Some(t), false)?;
+        if list.is_none() && is.as_deref() != Some(p) || list.is_some() && !at.is_dir() {
+            let _ = remove(&self.aside(p));
+            self.job_done(t, 2);
+            return Ok(());
+        }
+        // (the maker's, the function's, and the directory it's run in)
+        let (maker, what, dir) = match self.listed(p) {
+            None => {
+                let dir = p.parent().unwrap_or(&self.tree).to_path_buf();
+                (dir.join("(maker)"), "make", dir)
+            }
+            Some((dir, "names")) => (dir.join("(maker)"), "names", dir),
+            Some((dir, _)) => {
+                let of = self.template(&dir).unwrap_or_default();
+                (dir.join(of).join("(maker)"), "instances", dir)
+            }
+        };
+        let name = if what == "make" {
+            p.file_name().unwrap_or_default()
+        } else {
+            OsStr::new("")
+        };
+        let out = self.works[&t].out.clone();
+        let vars = self.vars(&dir);
+        // (a job's a line of fields: one with a tab or a newline in it is
+        // make's, if any)
+        let mut job = format!("{t}\t{what}").into_bytes();
+        for f in [dir.as_os_str(), name, out.as_os_str()] {
+            job.push(b'\t');
+            job.extend(f.as_bytes());
+        }
+        for (k, v) in &vars {
+            job.push(b'\t');
+            job.extend([k.as_bytes(), b"=", v.as_bytes()].concat());
+        }
+        let fields = 5 + vars.len();
+        let plain = job.split(|b| *b == b'\t').count() == fields && !job.contains(&b'\n');
+        job.push(b'\n');
+        let python = self.fork && plain && maker.join("maker.py").exists();
+        let slot = if python {
+            Some(self.loaded(t, &maker)?)
+        } else {
+            None
+        };
+        if self.trace {
+            match what {
+                "make" => eprintln!("makerfs: make {}", self.rel(p).display()),
+                _ => eprintln!("makerfs: {what} {}", self.rel(&dir).display()),
+            }
+        }
+        if let Some(s) = slot {
+            if let Some(f) = self.forkers.get_mut(&s) {
+                f.jobs.insert(t);
+            }
+            self.send(s, job);
+            return Ok(());
+        }
+        let program = maker.join(what);
+        if what != "make" && !program.exists() {
+            // (it doesn't say: none)
+            self.read_source(program, Some(t), true);
+            self.read_source(maker.join("maker.py"), Some(t), true);
+            if let Err(e) = fs::write(&out, "") {
+                die(&format!("{}: {e}", out.display()));
+            }
+            self.job_done(t, 0);
+            return Ok(());
+        }
+        let mut cmd = Command::new(program);
+        let stderr = std::io::stderr()
+            .as_fd()
+            .try_clone_to_owned()
+            .unwrap_or_else(|e| die(&format!("dup: {e}")));
+        if what == "make" {
+            cmd.arg(name);
+        }
+        ours_in(&mut cmd, &dir, true);
+        cmd.env("OUT", out).envs(vars);
+        cmd.stdin(Stdio::null()).stdout(stderr);
+        self.run(Use::Job(t), Job::Run(cmd));
+        Ok(())
+    }
+
+    // the forker for a job of maker's, which reads its loading (or its
+    // version, if it says one: that stands for it)
+    fn loaded(&mut self, t: TxId, maker: &Path) -> Result<Slot, Stop> {
+        // (an instance's maker's its template's: one process for all)
+        let maker = fs::canonicalize(maker).unwrap_or(maker.to_path_buf());
+        let dir = maker.parent().unwrap_or(&maker).to_path_buf();
+        let version = maker.join("version");
+        let says = version.exists();
+        if says {
+            self.read_source(version, Some(t), true);
+        }
+        self.read(Key::Loaded(dir.clone()), Some(t), !says)?;
+        Ok(match self.forking.get(&dir) {
+            Some(&s) => s,
+            None => self.forker(&dir, None),
+        })
+    }
+
+    // a new version for t's unit, if it's changed: it's `stamp`, now
+    fn commit(&mut self, t: TxId, changed: bool, present: bool, stamp: String) {
+        let u = self.core.txs[t].unit;
+        self.core.commit(t, changed, present);
+        self.stamps[u] = stamp;
+        self.keep(u);
+    }
+
+    // was t's unit there (or an instance, ...), before?
+    fn is_there(&self, t: TxId) -> bool {
+        self.core.units[self.core.txs[t].unit].version != ABSENT
+    }
+
+    // t's job exited, with `code`
+    fn job_done(&mut self, t: TxId, code: i32) {
+        let Some(Work { unit: u, out }) = self.works.remove(&t) else {
+            return;
+        };
+        let key = self.keys[u].clone();
+        let Key::Product(p) = key else {
+            // (a maker's loading; or an instance's list failed)
+            self.saved[u] = false;
+            let unwell = self.unwell.remove(&t);
+            if unwell {
+                self.core.abort(t);
+            } else if code == 0 {
+                self.commit(t, true, true, "loaded".to_string());
+            } else {
+                self.core.fail(t);
+            }
+            return self.done(t, unwell);
+        };
+        let list = self.listed(&p);
+        let what = match &list {
+            Some((d, which)) => format!("{}'s {which}", self.rel(d).display()),
+            None => self.rel(&p).display().to_string(),
+        };
+        if self.unwell.remove(&t) {
+            // (not its failure: not kept)
+            let _ = remove(&out);
+            eprintln!("makerfs: {what}: interrupted (EDEADLK)");
+            self.core.abort(t);
+            self.saved[u] = false;
+            return self.done(t, true);
+        }
+        let bad = |n: &OsString| hidden(n) || n.as_bytes().contains(&b'/');
+        let names = if list.is_some() {
+            lines(&out)
+        } else {
+            Vec::new()
+        };
+        let code = match names.iter().find(|n| bad(n)) {
+            Some(n) => {
+                eprintln!("makerfs: {what}: {n:?} isn't a name");
+                -1
+            }
+            None => code,
+        };
+        if code != 0 || !out.exists() {
+            let _ = remove(&out);
+            // (only ours: someone may have put something there just now)
+            self.take_away(&p);
+            self.unmade(&p);
+            if code == 2 && list.is_none() {
+                self.commit(t, self.is_there(t), false, "absent".to_string());
+            } else {
+                eprintln!("makerfs: {what}: failed ({code})");
+                self.core.fail(t);
+                self.saved[u] = false;
+            }
+            return self.done(t, false);
+        }
+        if let Some((d, which)) = &list {
+            // (what it no longer lists goes, if it made it)
+            for n in lines(&p)
+                .into_iter()
+                .filter(|n| *which == "names" && !names.contains(n))
+            {
+                self.take_away(&d.join(n));
+            }
+            if let Err(e) = fs::create_dir_all(p.parent().unwrap_or(&self.own)) {
+                die(&format!("{what}: {e}"));
+            }
+        } else {
+            self.made.insert(u);
+        }
+        // (early cutoff: made the same, the old one's kept, its version too)
+        let changed = !self.is_there(t) || !same(&p, &out);
+        // (recorded before it's put there: killed in between, what's there
+        // isn't what was recorded, so it's made again)
+        self.commit(t, changed, true, made(if changed { &out } else { &p }));
+        if changed {
+            if let Err(e) = self.put(&out, &p) {
+                die(&format!("{what}: {e}"));
+            }
+        } else {
+            let _ = remove(&out);
+            self.same += list.is_none() as usize;
+        }
+        self.done(t, false)
+    }
+
+    // removes the product at p, or its placeholder
+    fn take_away(&mut self, p: &Path) {
+        if self.ours(p) || fs::symlink_metadata(p).is_ok_and(|m| is_placeholder(&m)) {
+            let _ = remove(p);
+            self.filled.extend(p.parent().map(Path::to_path_buf));
+        }
+        if let Some(&u) = self.ids.get(&Key::Product(p.to_path_buf())) {
+            self.stamps[u] = "absent".to_string();
+        }
+    }
+
+    // out, put at p, over what's there
+    fn put(&self, out: &Path, p: &Path) -> std::io::Result<()> {
+        let dir = |p: &Path| fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
+        if !dir(out) && !dir(p) {
+            return fs::rename(out, p);
+        }
+        let gone = self.own.join("gone");
+        let _ = remove(&gone);
+        match fs::symlink_metadata(p) {
+            // (one that can't be written can't be renamed either)
+            Ok(m) if is_placeholder(&m) => remove(p)?,
+            Ok(_) => fs::rename(p, &gone)?,
+            Err(_) => {}
+        }
+        fs::rename(out, p)?;
+        let _ = remove(&gone);
+        Ok(())
+    }
+
+    // ---- workers, and forkers
+
+    // gives a worker (an idle one, else a new one) a job
+    fn run(&mut self, now: Use, job: Job) -> Slot {
+        let s = self.idle.pop().unwrap_or_else(|| {
+            self.slots.push(SlotState {
+                jobs: worker(self.slots.len(), self.events.clone()),
+                now: Use::Idle,
+                thread: 0,
+                leader: None,
+            });
+            self.slots.len() - 1
+        });
+        (self.slots[s].now, self.slots[s].leader) = (now, None);
+        if self.slots[s].jobs.send(job).is_err() {
+            die("a worker's gone");
+        }
+        s
+    }
+
+    fn forker(&mut self, dir: &Path, loading: By) -> Slot {
+        if self.trace {
+            eprintln!("makerfs: load {}", self.rel(dir).display());
+        }
+        // (-P: not what's in the current directory, its products, as modules)
+        let mut cmd = Command::new("python3");
+        ours_in(&mut cmd, dir, false);
+        cmd.args(["-P", "-c", FORK])
+            .env("MAKERFS_JOB", self.own.join("job"));
+        let s = self.run(Use::Forker, Job::Fork(cmd));
+        let f = Forker {
+            dir: dir.to_path_buf(),
+            loading,
+            stdin: None,
+            queued: Vec::new(),
+            groups: HashMap::new(),
+            jobs: HashSet::new(),
+            retiring: false,
+        };
+        self.forkers.insert(s, f);
+        self.forking.insert(dir.to_path_buf(), s);
+        s
+    }
+
+    fn send(&mut self, s: Slot, job: Vec<u8>) {
+        let Some(f) = self.forkers.get_mut(&s) else {
+            return;
+        };
+        match &mut f.stdin {
+            // (a failure's seen as the forker's exit)
+            Some(i) => {
+                let _ = i.write_all(&job).and_then(|_| i.flush());
+            }
+            None => f.queued.push(job),
+        }
+    }
+
+    // (its stdin closed once it has no job: it exits then)
+    fn retire(&mut self, s: Slot) {
+        if let Some(f) = self.forkers.get_mut(&s) {
+            f.retiring = true;
+            if f.jobs.is_empty() {
+                f.stdin = None;
+            }
+        }
+    }
+
+    fn on_forker_up(&mut self, s: Slot, stdin: ChildStdin, stdout: ChildStdout) {
+        answers(s, stdout, self.events.clone());
+        let Some(f) = self.forkers.get_mut(&s) else {
+            return;
+        };
+        f.stdin = Some(stdin);
+        for job in std::mem::take(&mut f.queued) {
+            self.send(s, job);
+        }
+        if self.forkers[&s].retiring {
+            self.retire(s);
+        }
+    }
+
+    // a forker's job done, or it's loaded its maker
+    fn on_reply(&mut self, s: Slot, tx: TxId, code: i32) {
+        let Some(f) = self.forkers.get_mut(&s) else {
+            return;
+        };
+        if tx == LOADED {
+            if let Some(t) = f.loading.take() {
+                self.job_done(t, 0);
+            }
+            return;
+        }
+        if !f.jobs.remove(&tx) {
+            return;
+        }
+        reap();
+        f.groups.retain(|_, t| *t != tx);
+        let retiring = f.retiring;
+        self.job_done(tx, code);
+        if retiring {
+            self.retire(s);
+        }
+    }
+
+    // a worker's command exited
+    fn on_exit(&mut self, s: Slot, code: i32) {
+        reap();
+        match std::mem::replace(&mut self.slots[s].now, Use::Idle) {
+            Use::Cmd => self.finish(code),
+            Use::Job(t) => self.job_done(t, code),
+            Use::Forker => {
+                if let Some(f) = self.forkers.remove(&s) {
+                    if self.forking.get(&f.dir) == Some(&s) {
+                        self.forking.remove(&f.dir);
+                    }
+                    for g in f.groups.keys() {
+                        unsafe { libc::killpg(*g, libc::SIGKILL) };
+                    }
+                    if !f.jobs.is_empty() || f.loading.is_some() {
+                        eprintln!(
+                            "makerfs: {}'s maker.py exited ({code})",
+                            self.rel(&f.dir).display()
+                        );
+                    }
+                    for t in f.jobs.into_iter().chain(f.loading) {
+                        self.job_done(t, -1);
+                    }
+                }
+            }
+            Use::Idle => {}
+        }
+        self.idle.push(s);
+    }
+
+    fn finish(&mut self, code: i32) -> ! {
+        let tmp = self.own.join("deps.tmp");
+        let all: String = (0..self.keys.len()).map(|u| self.line(u)).collect();
+        if let Err(e) =
+            fs::write(&tmp, all + ".\n").and_then(|_| fs::rename(&tmp, self.own.join("deps")))
+        {
+            die(&format!("saving: {e}"));
+        }
+        // (those that were looked at, and up to date already)
+        let fresh = self
+            .keys
+            .iter()
+            .zip(&self.core.units)
+            .enumerate()
+            .filter(|(u, (k, unit))| {
+                matches!(k, Key::Product(p) if !p.starts_with(&self.own))
+                    && unit.verified_at != 0
+                    && unit.version != ABSENT
+                    && !self.made.contains(u)
+            });
+        eprintln!(
+            "makerfs: made {} ({} the same), {} fresh",
+            self.made.len(),
+            self.same,
+            fresh.count()
+        );
+        std::process::exit(if code < 0 { 1 } else { code })
+    }
+
+    // ---- the units, kept in TREE/.makerfs/deps
+
+    // u, as it's kept: "U unit kind version stamp path", and, for what's
+    // made and up to date as far as it knows, "R unit", with what it read,
+    // UNIT:VERSION. (One with no R is to be made.)
+    fn line(&self, u: UnitId) -> String {
+        let unit = &self.core.units[u];
+        let (kind, path) = self.keys[u].parts();
+        let mut s = format!(
+            "U {u} {kind} {} {} {}\n",
+            unit.version,
+            self.stamps[u],
+            path.display()
+        );
+        if kind != 'S' && unit.status == Status::Done {
+            s += &format!("R {u}");
+            for d in &unit.deps {
+                s += &format!(" {}:{}", d.unit, d.version);
+            }
+            s.push('\n');
+        }
+        s
+    }
+
+    // adds u to the file, with what it read that's not there as it is now;
+    // and ".", at the end (without it, it wasn't all written: not kept).
+    // (finish writes it whole)
+    fn keep(&mut self, u: UnitId) {
+        self.saved[u] = false;
+        let mut s = String::new();
+        let read: Vec<UnitId> = self.core.units[u].deps.iter().map(|d| d.unit).collect();
+        for d in read.into_iter().chain([u]) {
+            if !std::mem::replace(&mut self.saved[d], true) {
+                s += &self.line(d);
+            }
+        }
+        if let Err(e) = self.file.write_all((s + ".\n").as_bytes()) {
+            die(&format!("saving: {e}"));
+        }
+    }
+
+    // the units an earlier run kept; those whose files aren't as they were
+    // then have changed
+    fn load(&mut self) {
+        let Ok(text) = fs::read_to_string(self.own.join("deps")) else {
+            return;
+        };
+        // (its key, version and stamp, and, if it's made, what it read)
+        type Kept = (Key, Version, String, Option<Vec<Dep>>);
+        let mut kept: Vec<Option<Kept>> = Vec::new();
+        for group in text
+            .split_inclusive("\n.\n")
+            .filter(|g| g.ends_with("\n.\n"))
+        {
+            for line in group.lines() {
+                let mut f = line.splitn(6, ' ');
+                let (what, Some(Ok(u))) = (f.next(), f.next().map(str::parse::<usize>)) else {
+                    continue;
+                };
+                match (what, f.next(), f.next(), f.next(), f.next()) {
+                    (Some("U"), Some(kind), Some(version), Some(stamp), Some(path)) => {
+                        let p = PathBuf::from(path);
+                        let key = match kind {
+                            "S" => Key::Source(p),
+                            "P" => Key::Product(p),
+                            "I" => Key::Instance(p),
+                            _ => Key::Loaded(p),
+                        };
+                        kept.resize_with(kept.len().max(u + 1), || None);
+                        kept[u] = Some((
+                            key,
+                            version.parse().unwrap_or(ABSENT),
+                            stamp.to_string(),
+                            None,
+                        ));
+                    }
+                    _ => {
+                        let reads = line.split(' ').skip(2).filter_map(|r| {
+                            let (unit, version) = r.split_once(':')?;
+                            Some(Dep {
+                                unit: unit.parse().ok()?,
+                                version: version.parse().ok()?,
+                            })
+                        });
+                        if let Some(Some((.., deps))) = kept.get_mut(u) {
+                            *deps = Some(reads.collect());
+                        }
+                    }
+                }
+            }
+        }
+        let (mut units, mut changed, mut clock) = (Vec::new(), Vec::new(), 1);
+        for (u, k) in kept.into_iter().enumerate() {
+            // (one that was never kept: nothing read it)
+            let none = || {
+                (
+                    Key::Loaded(PathBuf::new()),
+                    ABSENT,
+                    "absent".to_string(),
+                    None,
+                )
+            };
+            let (key, version, stamp, deps) = k.unwrap_or_else(none);
+            let done = deps.is_some();
+            let mut unit = Unit {
+                kind: if matches!(key, Key::Source(_)) {
+                    Kind::Source
+                } else {
+                    Kind::Product
+                },
+                version,
+                status: if done || matches!(key, Key::Source(_)) {
+                    Status::Done
+                } else {
+                    Status::Missing
+                },
+                deps: deps.unwrap_or_default(),
+                verified_at: 0,
+            };
+            clock = unit
+                .deps
+                .iter()
+                .map(|d| d.version)
+                .fold(clock.max(version), Version::max);
+            let mut stamp = stamp;
+            match &key {
+                Key::Source(p) => {
+                    let now = self::stamp(p);
+                    // (or it would be a product, now)
+                    if now != stamp || now == "absent" && self.could_be_made(p) {
+                        changed.push((u, now != "absent" || stamp == "absent"));
+                        stamp = now;
+                    }
+                }
+                Key::Product(p) => {
+                    let place = |p: &Path| {
+                        if p.exists() {
+                            p.to_path_buf()
+                        } else {
+                            self.aside(p)
+                        }
+                    };
+                    let now = made(&place(p));
+                    // (set aside, its instance's link to its maker is broken)
+                    let makes = p.starts_with(&self.own)
+                        || p.parent().is_some_and(|d| makes(d) || !d.exists());
+                    if !makes || stamp == "absent" && now != "absent" {
+                        // (it's someone's: as a source that's changed)
+                        unit.kind = Kind::Source;
+                        unit.status = Status::Done;
+                        unit.deps = Vec::new();
+                        changed.push((u, true));
+                        stamp = "absent".to_string();
+                    } else if now != stamp {
+                        // (it isn't as it was made: so nor is it at that
+                        // version)
+                        unit.status = Status::Missing;
+                        unit.version = ABSENT;
+                        unit.deps = Vec::new();
+                    }
+                }
+                Key::Instance(_) | Key::Loaded(_) => {}
+            }
+            let theirs = unit.kind == Kind::Source && !matches!(key, Key::Source(_));
+            units.push(unit);
+            if theirs {
+                // (if it's a product again, that's another)
+                self.keys.push(Key::Source(PathBuf::new()));
+                self.stamps.push(stamp);
+                self.saved.push(false);
+            } else {
+                self.add(key, stamp, true);
+            }
+        }
+        self.core = Core::restore(units, clock);
+        for (u, present) in changed {
+            self.core.source_changed(u, present);
+            self.saved[u] = false;
+        }
+    }
+
+    // p isn't there: would it be a maker's, if it were asked for?
+    fn could_be_made(&self, p: &Path) -> bool {
+        let rel = self.rel(p);
+        if rel.iter().any(|c| c == "(maker)" || is_template(c)) {
+            return false;
+        }
+        p.ancestors()
+            .find(|a| a.parent().is_some_and(|d| d.is_dir()))
+            .and_then(|a| a.parent())
+            .is_some_and(makes)
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let trace = args.first().is_some_and(|a| a == "--trace");
+    let args = &args[trace as usize..];
+    let (Some(tree), Some("--"), Some(_)) =
+        (args.first(), args.get(1).map(|s| s.as_str()), args.get(2))
+    else {
+        die("usage: makerfs [--trace] TREE -- CMD [ARG...]")
+    };
+    let tree = fs::canonicalize(tree).unwrap_or_else(|e| die(&format!("{tree}: {e}")));
+    let own = tree.join(".makerfs");
+    if let Err(e) = fs::create_dir_all(own.join("tmp")) {
+        die(&format!("{}: {e}", own.display()));
+    }
+    if fs::symlink_metadata(own.join("unrecorded")).is_err()
+        && let Err(e) = symlink("..", own.join("unrecorded"))
     {
-        say!("makerfs: {}: {e}", ws.join(META).display());
+        die(&format!("{}: {e}", own.display()));
     }
-    // (after the last snapshot, so they're kept as not made, not as failed)
-    match fs::kill_makers(&store) {
-        0 => {}
-        n => say!("makerfs: killed {n} processes of makers still running"),
+    // (Python writes no caches of what it compiles: in a (maker) they'd
+    // change the tree, and elsewhere go unrecorded, though one may be out of
+    // date: it's taken for its source's if the size and the second are)
+    unsafe { std::env::set_var("PYTHONDONTWRITEBYTECODE", "1") };
+    // (what a maker leaves running, once it's gone, is ours, not init's: so
+    // we're still its ancestor, and can read its memory with ptrace_scope 1)
+    if unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) } != 0 {
+        die(&format!("subreaper: {}", std::io::Error::last_os_error()));
     }
-    // (requests still waiting are for a mount that's gone)
-    rt.shutdown_background();
+    let file = fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(own.join("deps"));
+    let file = file.unwrap_or_else(|e| die(&format!("{}: {e}", own.display())));
+    let (events, rx) = channel();
+    let mut sup = Sup {
+        tree,
+        own,
+        trace,
+        fork: std::env::var_os("MAKERFS_NO_FORK").is_none(),
+        core: Core::new(),
+        ids: HashMap::new(),
+        keys: Vec::new(),
+        stamps: Vec::new(),
+        saved: Vec::new(),
+        file,
+        works: HashMap::new(),
+        parked: HashMap::new(),
+        unwell: HashSet::new(),
+        todo: Vec::new(),
+        events: events.clone(),
+        slots: Vec::new(),
+        idle: Vec::new(),
+        forkers: HashMap::new(),
+        forking: HashMap::new(),
+        refused: HashSet::new(),
+        templates: HashMap::new(),
+        renewed: HashSet::new(),
+        looked: HashSet::new(),
+        filled: HashSet::new(),
+        made: HashSet::new(),
+        same: 0,
+    };
+    sup.load();
+    let mut cmd = Command::new(&args[2]);
+    cmd.args(&args[3..]);
+    ours_in(&mut cmd, Path::new("."), true);
+    sup.run(Use::Cmd, Job::Run(cmd));
+    for ev in rx {
+        match ev {
+            Event::Listener(s, fd, thread) => {
+                sup.slots[s].thread = thread;
+                reader(s, fd, events.clone())
+            }
+            Event::Notif(s, fd, n) => sup.on_notif(s, fd, n),
+            // (a worker's thread is gone: not expected)
+            Event::Hup(fd) => {
+                unsafe { libc::close(fd) };
+            }
+            Event::Done(s, code) => sup.on_exit(s, code),
+            Event::ForkerUp(s, i, o) => sup.on_forker_up(s, i, o),
+            Event::Reply(s, tx, code) => sup.on_reply(s, tx, code),
+        }
+        sup.go_on();
+    }
 }

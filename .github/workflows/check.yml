@@ -24,9 +24,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - uses: actions/setup-python@v5
         with:
-          # (the makers' library uses `type` statements: 3.12 or newer)
+          # (3.12 or newer)
           python-version: "3.13"
-      - run: pip install mypy==2.4.1
+      - run: pip install mypy==2.4.1 ruff
       - run: cargo fmt --check
       - run: make lint PROFILE=debug
       - run: make test PROFILE=debug

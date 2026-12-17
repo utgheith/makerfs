@@ -1,0 +1,37 @@
+#!/usr/bin/env -S python3 -P
+# milestones/<milestone>/runs/<student>/runner [-n N]: runs the
+# milestone's tests on what it grades of the student's, advancing each by a
+# run, of runs 0 to N-1 (default 1: see runner.py), and reports how many
+# passed in each. In the mount. The
+# work is runner.py's; the runners above (the milestone's, the project's,
+# ...) run every student's.
+import os
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from types import ModuleType
+
+args = sys.argv[1:]
+n = 1
+if args[:1] == ["-n"] and len(args) == 2 and args[1].isdigit():
+    n = int(args[1])
+elif args:
+    sys.exit("usage: runner [-n N]")
+
+here = Path(__file__).parent
+# (no __pycache__ in the mount; and not imported, as Python would search, and
+# so list, this directory for every module)
+runner = ModuleType("runner")
+runner.__file__ = str(here / "runner.py")
+exec(compile((here / "runner.py").read_text(), runner.__file__, "exec"), runner.__dict__)
+
+# (as many reads at once as there are threads: each test holds its own)
+with ThreadPoolExecutor(max_workers=max(1, len(os.sched_getaffinity(0)))) as pool:
+    r = runner.run(here, n, pool)
+errors = runner.errors(r)
+if not r.error:
+    print(runner.heading(r))
+    print(runner.line(r))
+for e in errors:
+    print(f"runner: {e}", file=sys.stderr)
+sys.exit(1 if errors else 0)

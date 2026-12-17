@@ -1,7 +1,7 @@
 // The decisions: units, versions, read sets, freshness, transactions,
 // waits and deadlock detection. No I/O, and no dependencies but vstd's
 // verus! (rustc builds what's in it with its specs and proofs left out);
-// the shell (fs.rs) does everything else and asks this what to do.
+// the shell (main.rs) does everything else and asks this what to do.
 //
 // Written for Verus (see DESIGN.md): state is Vecs indexed by ids, loops
 // are while loops, the one recursive function takes fuel, and nothing
@@ -271,7 +271,7 @@ impl Core {
         self.units.len() - 1
     }
 
-    // A unit a store had, loaded when it's first touched (see fs.rs), not
+    // A unit a store had, loaded when it's first touched, not
     // all at once (restore): its version, and those it read, given by the
     // clock already, as restore takes them. As restore leaves them: nothing
     // is being produced, and nothing is known to be fresh.

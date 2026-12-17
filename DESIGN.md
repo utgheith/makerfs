@@ -1,5 +1,9 @@
 # makerfs
 
+> **Out of date.** This describes the FUSE file system, as of the tag `fuse-final`. What
+> replaced it is described in [README.md](README.md) and [src/main.rs](src/main.rs). The
+> ideas (versions, read sets, early cutoff, the verified core) are the same.
+
 A file system that is also a build system. Files are either *sources*,
 which people write, or *products*, which programs called *makers* write
 when someone reads them. The file system records what each production

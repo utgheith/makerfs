@@ -1,0 +1,40 @@
+#!/usr/bin/env -S python3 -P
+# projects/<project>/runner [-n N]: runs the tests of every milestone below, and reports
+# each one's, under its name. In the mount. The work is runner.py's.
+#
+#   ./runner -n 3        a run more of each test, up to 3
+import sys
+import time
+from pathlib import Path
+from types import ModuleType
+
+args = sys.argv[1:]
+n = 1
+if args[:1] == ["-n"] and len(args) == 2 and args[1].isdigit():
+    n = int(args[1])
+elif args:
+    sys.exit("usage: runner [-n N]")
+
+here = Path(__file__).parent
+# (no __pycache__ in the mount; and not imported, as Python would search, and
+# so list, this directory for every module)
+runner = ModuleType("runner")
+runner.__file__ = str(here / "runner.py")
+exec(compile((here / "runner.py").read_text(), runner.__file__, "exec"), runner.__dict__)
+
+start = time.monotonic()
+failed = []
+for name, results in runner.run(here, n):
+    print(f"== {name}")
+    for line in runner.report(results):
+        print(line)
+    sys.stdout.flush()
+    errors = runner.errors(results)
+    for e in errors:
+        print(f"runner: {name}: {e}", file=sys.stderr)
+    if errors:
+        failed.append(name)
+print(f"({time.monotonic() - start:.1f}s)")
+if failed:
+    print(f"runner: failed in {', '.join(failed)}", file=sys.stderr)
+    sys.exit(1)

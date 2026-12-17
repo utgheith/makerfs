@@ -1,0 +1,9 @@
+#!/usr/bin/env python3
+# count/NAME: how many lines upper/NAME has, and how many start with A
+import os, sys
+try:
+    lines = open(f"../upper/{sys.argv[1]}").read().splitlines()
+except FileNotFoundError:
+    sys.exit(2)
+with open(os.environ["OUT"], "w") as out:
+    out.write(f"{len(lines)} {sum(l.startswith('A') for l in lines)}\n")
