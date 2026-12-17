@@ -419,6 +419,42 @@ sys.exit(os.waitstatus_to_exitcode(pty.spawn(sys.argv[1:])))
 EOF
 check "    in a terminal too" "gone" \
     "$(timeout 20 python3 terminal.py "$S" . -- sh -c 'cat runs/a/0/out; rm -r runs/a/0 && echo gone; mkdir runs/a/0; cat runs/a/0/out' < /dev/null 2>&1 | tr -d '\r' | grep 'gone\|rm:')"
+# a shell at a terminal: it can read it, and Ctrl-C is for what it runs
+cat > typed.py <<'EOF'
+import os, pty, select, sys, time
+pid, fd = pty.fork()
+if pid == 0:
+    os.environ["PS1"] = "> "
+    os.execv(sys.argv[1], [sys.argv[1], ".", "--", "bash", "--norc", "--noprofile", "-i"])
+out = b""
+def until(text):
+    end = time.time() + 5
+    while text not in out[seen:] and time.time() < end:
+        if select.select([fd], [], [], 0.1)[0]:
+            try:
+                data = os.read(fd, 4096)
+            except OSError:
+                return
+            globals()["out"] += data
+    if text not in out[seen:]:
+        print("no", text)
+        os.kill(pid, 9)
+        sys.exit(1)
+seen = 0
+until(b"> ")
+for typed, then in [
+    (b"echo up $((40 + 2))\n", b"up 42"),
+    (b"echo go $((1 + 1)); sleep 60\n", b"go 2"),
+    (b"\x03", b"> "),
+    (b"echo still $((40 + 3))\n", b"still 43"),
+    (b"exit 7\n", b"makerfs: made"),
+]:
+    seen = len(out)
+    os.write(fd, typed)
+    until(then)
+print("exit", os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
+EOF
+check "a shell at a terminal" "exit 7" "$(timeout 30 python3 typed.py "$S" 2>&1)"
 ln -s runs/a/0 at
 maker links <<'EOF'
 import os

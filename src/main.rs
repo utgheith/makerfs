@@ -108,6 +108,7 @@ enum Event {
 
 // what a worker's given to run
 enum Job {
+    Cmd(Command),
     Run(Command),
     Fork(Command),
 }
@@ -211,6 +212,22 @@ fn install() -> RawFd {
     }
 }
 
+// Ctrl-C is for CMD, which is in our group: if it ends, so do we, the records
+// saved; if it doesn't (a shell), nor do we. (A handler, not SIG_IGN, which
+// CMD would inherit; and if it's ignored already, it stays so.)
+fn leave_ctrl_c() {
+    extern "C" fn nothing(_: libc::c_int) {}
+    unsafe {
+        let mut a: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(libc::SIGINT, std::ptr::null(), &mut a);
+        if a.sa_sigaction == libc::SIG_DFL {
+            a.sa_sigaction = nothing as extern "C" fn(libc::c_int) as usize;
+            a.sa_flags = libc::SA_RESTART;
+            libc::sigaction(libc::SIGINT, &a, std::ptr::null_mut());
+        }
+    }
+}
+
 fn die(why: &str) -> ! {
     eprintln!("makerfs: {why}");
     std::process::exit(1)
@@ -221,7 +238,9 @@ fn die(why: &str) -> ! {
 // killed when it exits. What leaves the group (by setsid, say) is still
 // below the leader, a subreaper: an orphan becomes its child. So a call is
 // the job's if its process is, or is below, the leader; and what's left
-// when the leader exits becomes ours, and is killed (see reap).
+// when the leader exits becomes ours, and is killed (see reap). CMD stays in
+// our group: one of its own would be in the terminal's background, and
+// stopped when it read from it.
 fn worker(slot: Slot, events: Sender<Event>) -> Sender<Job> {
     let (jobs, rx) = channel::<Job>();
     std::thread::spawn(move || {
@@ -232,11 +251,14 @@ fn worker(slot: Slot, events: Sender<Event>) -> Sender<Job> {
         }
         let _ = events.send(Event::Listener(slot, fd, unsafe { libc::gettid() }));
         for job in rx {
-            let (mut cmd, forker) = match job {
-                Job::Run(cmd) => (cmd, false),
-                Job::Fork(cmd) => (cmd, true),
+            let (mut cmd, forker, own_group) = match job {
+                Job::Cmd(cmd) => (cmd, false, false),
+                Job::Run(cmd) => (cmd, false, true),
+                Job::Fork(cmd) => (cmd, true, true),
             };
-            cmd.process_group(0);
+            if own_group {
+                cmd.process_group(0);
+            }
             if forker {
                 cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
             }
@@ -246,7 +268,9 @@ fn worker(slot: Slot, events: Sender<Event>) -> Sender<Job> {
                         let _ = events.send(Event::ForkerUp(slot, i, o));
                     }
                     let code = child.wait().ok().and_then(|s| s.code()).unwrap_or(-1);
-                    unsafe { libc::killpg(child.id() as i32, libc::SIGKILL) };
+                    if own_group {
+                        unsafe { libc::killpg(child.id() as i32, libc::SIGKILL) };
+                    }
                     code
                 }
                 Err(e) => {
@@ -2126,7 +2150,8 @@ fn main() {
     let mut cmd = Command::new(&args[2]);
     cmd.args(&args[3..]);
     ours_in(&mut cmd, Path::new("."), true);
-    sup.run(Use::Cmd, Job::Run(cmd));
+    leave_ctrl_c();
+    sup.run(Use::Cmd, Job::Cmd(cmd));
     for ev in rx {
         match ev {
             Event::Listener(s, fd, thread) => {
