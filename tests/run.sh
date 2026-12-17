@@ -412,6 +412,13 @@ check "  what it read unrecorded changed: it stays" "a 0 5
 makerfs: made 0 (0 the same), 1 fresh" "$(run cat runs/a/0/out)"
 check "  removed, and made again, in one go" "a 0 5
 a 0 6" "$(run sh -c 'cat runs/a/0/out; rm -r runs/a/0; mkdir runs/a/0; cat runs/a/0/out' | head -2)"
+# (rm looks at each file again before it removes it, if it might ask)
+cat > terminal.py <<'EOF'
+import os, pty, sys
+sys.exit(os.waitstatus_to_exitcode(pty.spawn(sys.argv[1:])))
+EOF
+check "    in a terminal too" "gone" \
+    "$(timeout 20 python3 terminal.py "$S" . -- sh -c 'cat runs/a/0/out; rm -r runs/a/0 && echo gone; mkdir runs/a/0; cat runs/a/0/out' < /dev/null 2>&1 | tr -d '\r' | grep 'gone\|rm:')"
 ln -s runs/a/0 at
 maker links <<'EOF'
 import os

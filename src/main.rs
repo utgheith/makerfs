@@ -68,6 +68,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::mpsc::{Sender, channel};
+use std::time::SystemTime;
 
 use libc::{c_long, seccomp_notif, sock_filter};
 
@@ -854,6 +855,8 @@ struct Sup {
     templates: HashMap<PathBuf, ((i64, i64), Option<OsString>)>,
     // (the instances brought up to date with their templates)
     renewed: HashSet<PathBuf>,
+    // (those people made, with mkdir: which directory it was)
+    by_people: HashMap<PathBuf, (u64, Option<SystemTime>)>,
     looked: HashSet<UnitId>,
     // (the directories we've put names in, or taken some away, since
     // they were last listed)
@@ -1095,8 +1098,13 @@ impl Sup {
             let ours = there.as_ref().is_none_or(is_placeholder) || self.ours(&child);
             if let Some(t) = self.template(&d).filter(|_| !hidden(c)) {
                 if by_mkdir(&d, &t) {
-                    if !ours && there.is_some_and(|m| m.is_dir()) {
-                        self.renew(&d, &t, &child);
+                    // (once for each directory: one that's lost its maker
+                    // since is being removed, by rm -r)
+                    if let Some(m) = there.filter(|m| !ours && m.is_dir()) {
+                        let id = (m.ino(), m.created().ok());
+                        if self.by_people.insert(child.clone(), id) != Some(id) {
+                            self.renew(&d, &t, &child);
+                        }
                     }
                 } else if ours || is_instance(&child) {
                     match self.read(Key::Instance(child.clone()), by, record) {
@@ -2108,6 +2116,7 @@ fn main() {
         refused: HashSet::new(),
         templates: HashMap::new(),
         renewed: HashSet::new(),
+        by_people: HashMap::new(),
         looked: HashSet::new(),
         filled: HashSet::new(),
         made: HashSet::new(),
