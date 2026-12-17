@@ -850,8 +850,13 @@ than the clock was. So a unit that changes gets a version no read has
 recorded, and whatever read the old one is stale: a change is never
 mistaken for none. Every function that changes the core keeps the
 invariant (`Core::inv`), and each one that gives out a version
-(`add_source`, `source_changed`, `commit`, `fail`) ensures it's newer
-than everything before. `ABSENT` is reused on purpose: absent then and
+(`add_source`, `source_changed`, `commit`, `fail`, `abort`, `forget`)
+ensures it's newer than everything before. `forget` has a product made
+again whatever it read, as `--retry-failed` does with each failure kept.
+After it, it's proved, nothing found fresh before is taken as fresh
+without being checked again; and a failure forgotten gets a new version, so
+what read the failure is made again even if the product comes out as it
+was before it failed. `ABSENT` is reused on purpose: absent then and
 absent now is no change. Two things are taken as given, as
 preconditions: a snapshot's clock is at least every version in it
 (`restore`), and the clock doesn't reach `u64::MAX` (2^64 changes).

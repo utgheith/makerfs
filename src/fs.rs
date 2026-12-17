@@ -1807,21 +1807,22 @@ impl MakerFs {
                 })
         };
         let (mut again, mut retried) = (0, 0);
-        let units = snap
-            .records
-            .iter()
-            .map(|r| {
-                let mut unit = r.unit.clone();
-                if unit.status == Status::Failed && interrupted(&r.key) {
-                    unit.status = Status::Missing;
-                    again += 1;
-                } else if unit.status == Status::Failed && retry_failed {
-                    unit.status = Status::Missing;
-                    retried += 1;
-                }
-                unit
-            })
-            .collect();
+        let mut core = Core::restore(
+            snap.records.iter().map(|r| r.unit.clone()).collect(),
+            snap.clock,
+        );
+        for (u, r) in snap.records.iter().enumerate() {
+            if r.unit.status != Status::Failed {
+                continue;
+            }
+            if interrupted(&r.key) {
+                core.forget(u);
+                again += 1;
+            } else if retry_failed {
+                core.forget(u);
+                retried += 1;
+            }
+        }
         if again > 0 {
             say!("makerfs: {again} products failed as the makers' process ended: not made");
         }
@@ -1832,7 +1833,7 @@ impl MakerFs {
         }
         // (what's on disk, each unit's line: a save writes those that differ)
         let saver = Saver::loaded(&snap);
-        let me = Self::with(tree, store, mount, Core::restore(units, snap.clock));
+        let me = Self::with(tree, store, mount, core);
         *me.0.saving.lock().unwrap() = saver;
         let mut changed = 0;
         {
@@ -2211,14 +2212,15 @@ impl Inner {
                     .is_some_and(|l| l.starts_with("the makers' process ended"));
             let past = unit.version > clock || unit.deps.iter().any(|d| d.version > clock);
             let retried = unit.status == Status::Failed && st.retry_failed;
-            if broken || past || interrupted || retried {
+            if broken || past {
                 unit.status = Status::Missing;
-                if broken || past {
-                    unit.deps.clear();
-                    unit.version = ABSENT;
-                }
+                unit.deps.clear();
+                unit.version = ABSENT;
             }
             let u = st.core.load(unit);
+            if interrupted || retried {
+                st.core.forget(u);
+            }
             ids.insert(r.key.clone(), u);
             st.ids.insert(r.key.clone(), u);
             if matches!(r.key, Key::Source(_) | Key::Made(_)) {

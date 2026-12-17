@@ -63,6 +63,13 @@ pub struct Unit {
     pub verified_at: u64,
 }
 
+impl Unit {
+    // a product that was made, or failed
+    pub open spec fn settled(&self) -> bool {
+        self.kind == Kind::Product && (self.status == Status::Done || self.status == Status::Failed)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Tx {
     pub unit: UnitId,
@@ -106,11 +113,12 @@ pub struct Core {
     pub txs: Vec<Tx>,
     // ticks at every change
     pub clock: u64,
-    // The clock when a source last changed: a unit found fresh in this
-    // epoch stays fresh until the next (check keeps it, in verified_at).
-    // Nothing else makes a fresh unit stale: a new unit isn't among what
-    // anything read, and a production finishes only a unit that was stale
-    // or missing, so nothing found fresh read it. (The clock itself ticks
+    // The clock when a source last changed, or a product was forgotten: a
+    // unit found fresh in this epoch stays fresh until the next (check
+    // keeps it, in verified_at). Nothing else makes a fresh unit stale: a
+    // new unit isn't among what anything read, and a production finishes
+    // only a unit that was stale or missing, so nothing found fresh read
+    // it. (The clock itself ticks
     // far more often: at every source first seen, as makers look names
     // up, and every production; checking afresh at each of those, under
     // the lock, was most of what requests cost.)
@@ -135,9 +143,11 @@ pub open spec fn deps_given(deps: Seq<Dep>, clock: u64) -> bool {
 impl Core {
     pub open spec fn inv(&self) -> bool {
         &&& self.clock >= 1
+        &&& 1 <= self.epoch <= self.clock
         &&& forall|i: int| 0 <= i < self.units.len() ==>
                 given((#[trigger] self.units@[i]).version, self.clock)
                 && deps_given(self.units@[i].deps@, self.clock)
+                && self.units@[i].verified_at <= self.epoch
         &&& forall|t: int| 0 <= t < self.txs.len() ==>
                 (#[trigger] self.txs@[t]).unit < self.units.len()
                 && deps_given(self.txs@[t].reads@, self.clock)
@@ -146,6 +156,7 @@ impl Core {
     // what a check leaves as it was: all but when units were found fresh
     pub open spec fn frames(&self, old: &Core) -> bool {
         &&& self.clock == old.clock
+        &&& self.epoch == old.epoch
         &&& self.txs@ == old.txs@
         &&& self.units.len() == old.units.len()
         &&& forall|i: int| 0 <= i < self.units.len() ==>
@@ -194,6 +205,7 @@ impl Core {
             i <= units.len(),
             forall|j: int| 0 <= j < units.len() ==>
                 given((#[trigger] units@[j]).version, clock) && deps_given(units@[j].deps@, clock),
+            forall|j: int| 0 <= j < i ==> (#[trigger] units@[j]).verified_at == 0,
         decreases units.len() - i,
         {
             if let Status::Producing(_) = units[i].status {
@@ -217,6 +229,7 @@ impl Core {
     ensures
         final(self).clock == old(self).clock + 1,
         r == final(self).clock,
+        final(self).epoch == old(self).epoch,
         final(self).units@ == old(self).units@,
         final(self).txs@ == old(self).txs@,
     {
@@ -645,6 +658,52 @@ impl Core {
         self.units[u].verified_at = 0;
     }
 
+    // The product `u` is to be made again, whatever it read: what it made is
+    // gone, say. Nothing is kept as fresh from before (a new epoch), as
+    // what read `u` isn't now. Its version is kept, so if it's made the same
+    // what read it is fresh again; but a failure gets a new one, as abort
+    // gives: what's made next may come out the same as before the failure,
+    // and whatever read the failure must still be stale. One that's being
+    // produced is left alone, and so is a source.
+    pub fn forget(&mut self, u: UnitId)
+    requires old(self).inv(), old(self).clock < u64::MAX,
+    ensures
+        final(self).inv(),
+        final(self).txs@ == old(self).txs@,
+        final(self).units.len() == old(self).units.len(),
+        // (no other unit changes)
+        forall|i: int| 0 <= i < old(self).units.len() && i != u ==>
+            final(self).units@[i] == old(self).units@[i],
+        u < old(self).units.len() && old(self).units@[u as int].settled() ==> {
+            &&& final(self).units@[u as int].status == Status::Missing
+            &&& final(self).units@[u as int].deps@ == old(self).units@[u as int].deps@
+            &&& old(self).units@[u as int].status == Status::Failed
+                ==> final(self).units@[u as int].version > old(self).clock
+            &&& old(self).units@[u as int].status != Status::Failed
+                ==> final(self).units@[u as int].version == old(self).units@[u as int].version
+            // (whatever is found fresh from now on is checked again)
+            &&& forall|i: int| 0 <= i < final(self).units.len() ==>
+                (#[trigger] final(self).units@[i]).verified_at < final(self).epoch
+        },
+        !(u < old(self).units.len() && old(self).units@[u as int].settled())
+            ==> *final(self) == *old(self),
+    {
+        if u >= self.units.len() || !matches!(self.units[u].kind, Kind::Product) {
+            return;
+        }
+        let failed = match self.units[u].status {
+            Status::Done => false,
+            Status::Failed => true,
+            Status::Missing | Status::Producing(_) => return,
+        };
+        let c = self.tick();
+        self.epoch = c;
+        self.units[u].status = Status::Missing;
+        if failed {
+            self.units[u].version = c;
+        }
+    }
+
     // a production's own read: `u` at `version`, outside demand (the
     // maker's own files, which are always fresh sources or the product
     // that contains them)
@@ -844,6 +903,59 @@ mod tests {
         c.source_changed(s, true);
         // p succeeds, with the content it had before it failed: still a
         // new version, so q is tried again
+        produce(&mut c, p, &[s], false);
+        assert!(matches!(c.demand(q, None), Demand::Produce(_)));
+    }
+
+    #[test]
+    fn a_forgotten_product_is_made_again() {
+        let mut c = Core::new();
+        let s = c.add_source(true);
+        let p = c.add_product();
+        let q = c.add_product();
+        produce(&mut c, p, &[s], true);
+        produce(&mut c, q, &[p], true);
+        assert!(matches!(c.demand(q, None), Demand::Ready(_)));
+        // (q was found fresh: not any more)
+        c.forget(p);
+        assert_eq!(c.demand(q, None), Demand::Refresh(p));
+        // made the same: q is fresh again
+        produce(&mut c, p, &[s], false);
+        assert!(matches!(c.demand(q, None), Demand::Ready(_)));
+        // made different: it isn't
+        c.forget(p);
+        produce(&mut c, p, &[s], true);
+        assert!(matches!(c.demand(q, None), Demand::Produce(_)));
+        // neither a source nor what's being produced is forgotten
+        let before = (c.clock, c.units[s].version, c.units[q].status);
+        c.forget(s);
+        c.forget(q);
+        assert_eq!(before, (c.clock, c.units[s].version, c.units[q].status));
+    }
+
+    #[test]
+    fn what_read_a_forgotten_failure_is_stale() {
+        let mut c = Core::new();
+        let s = c.add_source(true);
+        let p = c.add_product();
+        let q = c.add_product();
+        produce(&mut c, p, &[s], true);
+        c.source_changed(s, true);
+        let t = match c.demand(p, None) {
+            Demand::Produce(t) => t,
+            d => panic!("expected a production, got {d:?}"),
+        };
+        assert!(matches!(c.demand(s, Some(t)), Demand::Ready(_)));
+        c.fail(t);
+        // q reads the failure, and makes something all the same
+        let tq = match c.demand(q, None) {
+            Demand::Produce(t) => t,
+            d => panic!("expected a production, got {d:?}"),
+        };
+        assert_eq!(c.demand(p, Some(tq)), Demand::Failed);
+        c.commit(tq, true, true);
+        // p comes out as it was before it failed: q read the failure
+        c.forget(p);
         produce(&mut c, p, &[s], false);
         assert!(matches!(c.demand(q, None), Demand::Produce(_)));
     }

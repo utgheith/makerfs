@@ -952,6 +952,45 @@ check "  but not with --retry-failed" "got" "$(cat needy/got 2>&1)"
 check "    which says so" 1 "$(grep -c -- "--retry-failed: every failure kept is made again" "$work/fs.err")"
 check "    made once more" 2 "$(runs 'needy produce got')"
 unmounted
+# (made the same as before it failed: what read the failure is made again
+# all the same)
+cat > "$work/tree/needy/(maker)/maker.py" <<EOS
+import os
+import makerfs
+
+
+class Needy(makerfs.Maker):
+    def label(self):
+        return "needy"
+
+    async def list(self):
+        return ["got", "seen"]
+
+    async def produce(self, name):
+        if name == "seen":
+            try:
+                text = await self.req.read_text("got")
+            except OSError:
+                text = "failed\n"
+            self.req.out(name).write_text(text)
+            return
+        await self.req.read_text("when")
+        if not os.path.exists("$work/needed"):
+            makerfs.fail("not there")
+        self.req.out(name).write_text("got\n")
+EOS
+echo 1 > "$work/tree/needy/when"
+mounted
+check "a product, read by another" "got" "$(cat needy/seen 2>&1)"
+rm "$work/needed"
+echo 2 > needy/when
+check "  that fails, and the other says so" "failed" "$(cat needy/seen 2>&1)"
+unmounted
+touch "$work/needed"
+mounted --retry-failed
+check "  made as it was, with --retry-failed" "got" "$(cat needy/got 2>&1)"
+check "    and the other again" "got" "$(cat needy/seen 2>&1)"
+unmounted
 rm -r "$work/tree/needy" "$work/needed"
 
 echo "# the makers' memory, capped (--memory)"
