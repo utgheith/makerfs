@@ -1,0 +1,7 @@
+#!/bin/sh
+# check/CASE: pass, or how what hello says of cases/CASE.in isn't cases/CASE.out
+[ -f "../cases/$1.in" ] || exit 2
+# (it couldn't be made: nor can this)
+[ -x ../bin/hello ] || exit 1
+../bin/hello < "../cases/$1.in" | diff "../cases/$1.out" - > "$OUT" && echo pass > "$OUT"
+exit 0

@@ -1,0 +1,11 @@
+#!/bin/sh
+# bin/hello, from all of obj/
+[ "$1" = hello ] || exit 2
+# (asked for all at once, they're compiled at the same time)
+all=
+for o in ../obj/*.o; do
+    cat "$o" > /dev/null 2>&1 &
+    all="$all $!"
+done
+for p in $all; do wait "$p" || exit 1; done
+gcc ../obj/*.o -o "$OUT"

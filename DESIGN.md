@@ -293,7 +293,11 @@ Each of these was a bug, or cost a rewrite.
 - **No nesting.** A process can have one filter with a listener, so makerfs refuses to run under makerfs, and can't run under
   anything else that uses one.
 - **No new privileges.** The filter needs `no_new_privs`, so setuid programs don't work below
-  it: no `sudo`, no rootless podman.
+  it: no `sudo`. Rootless podman needs `newuidmap`, which is one, to set up its user namespace, so it fails, unless
+  it's in one already: `podman unshare makerfs TREE -- CMD`.
+- **A container's paths are its own.** What's read in one is recorded by the path it has there. So TREE is to be
+  mounted at its own path (`-v $TREE:$TREE`): anywhere else, its files aren't known for TREE's, nothing's recorded,
+  and what was made from them goes stale.
 - **Only what's started by makerfs is under it.** To look around, start a shell: `makerfs TREE -- bash`.
 - **What CMD leaves running** when it ends can open nothing more.
 - **`..` after a link** is taken from the path as written, not from where the link leads.

@@ -545,4 +545,24 @@ check "  the other way" "upper/(maker)/make
   upper/names.txt
     count/names.txt" "$("$here/tools/mdeps" --up . 'upper/(maker)/make')"
 check "outside, as last made" "4 2" "$(cat count/names.txt)"
+
+# the demo
+if command -v gcc > /dev/null; then
+    cp -r "$here/demo/c" "$t/c"
+    cd "$t/c"
+    checks() { run grep -rh . check --exclude-dir='(maker)' | sort | xargs; }
+    check "a C program" "makerfs: made 6 (0 the same), 0 fresh pass pass" "$(checks)"
+    echo '// a comment' >> src/greet.c
+    check "  a comment: the object's the same" "makerfs: made 1 (1 the same), 5 fresh pass pass" "$(checks)"
+    echo 1.1 > version
+    check "  the source of a header that's made" "makerfs: made 5 (2 the same), 1 fresh pass pass" "$(checks)"
+    check "    is in what's built" "1.1" "$(run bin/hello --version | head -1)"
+    sed -i s/Hello/Hi/ src/greet.h
+    check "  a header changed, and a check fails" "> Hi, ada!" "$(run cat check/two | grep ada | tail -1)"
+    echo 'int x = ;' > src/more.c
+    check "  a new source, which doesn't compile" "cat: check/two: Input/output error" "$(run cat check/two | grep ^cat)"
+    rm src/more.c
+    check "    and once it's gone" "pass" "$(run cat check/none | head -1)"
+    cd "$t"
+fi
 [ "$fails" = 0 ] && echo "all passed" || { echo "$fails failed"; exit 1; }

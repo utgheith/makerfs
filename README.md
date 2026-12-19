@@ -20,6 +20,8 @@ cp -r example /tmp/example && cd /tmp/example
 `makerfs [--trace] TREE -- CMD [ARG...]` runs CMD, with TREE made as CMD, and everything it starts, reads it. `--trace` says what's
 made. CMD can be a shell. Outside makerfs, the same files are there, as they were last made.
 
+[demo/c](demo/c) builds and checks a C program: it finds the headers by itself.
+
 [DESIGN.md](DESIGN.md) says how it works, and why. The [grader](https://github.com/utgheith/grader) is a program built on it.
 
 A second makerfs on the same TREE waits till the first one ends, so a shell left open under makerfs holds up the rest.

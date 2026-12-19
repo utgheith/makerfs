@@ -1,0 +1,3 @@
+#!/bin/sh
+# an object for each source
+for c in ../src/*.c; do basename "$c" .c | sed 's/$/.o/'; done > "$OUT"

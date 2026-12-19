@@ -1,0 +1,3 @@
+#!/bin/sh
+# a check for each case
+for c in ../cases/*.in; do basename "$c" .in; done > "$OUT"

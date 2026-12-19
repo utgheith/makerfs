@@ -1,0 +1,4 @@
+#!/bin/sh
+# gen/version.h, from version
+[ "$1" = version.h ] || exit 2
+echo "#define VERSION \"$(cat ../version)\"" > "$OUT"

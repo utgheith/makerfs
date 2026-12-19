@@ -1,0 +1,6 @@
+#!/bin/sh
+# obj/X.o, from src/X.c, and whatever that includes
+c=../src/${1%.o}.c
+[ "$1" != "${1%.o}" ] && [ -f "$c" ] || exit 2
+# (-iquote, not -I: <stdio.h> isn't looked for in gen/)
+gcc $(cat ../flags) -iquote ../gen -c "$c" -o "$OUT"
