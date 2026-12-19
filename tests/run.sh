@@ -19,8 +19,19 @@ seq 2 > "$t/inputs/n2.txt"
 seq 3 > "$t/inputs/n3.txt"
 cd "$t"
 fails=0
+# (in color at a terminal, unless NO_COLOR says not)
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
+    green=$(printf '\033[32m') red=$(printf '\033[31m') plain=$(printf '\033[0m')
+else
+    green= red= plain=
+fi
 check() { # NAME EXPECTED ACTUAL
-    if [ "$2" = "$3" ]; then echo "ok   $1"; else echo "FAIL $1: expected [$2], got [$3]"; fails=$((fails + 1)); fi
+    if [ "$2" = "$3" ]; then
+        echo "${green}ok${plain}   $1"
+    else
+        echo "${red}FAIL${plain} $1: expected [$2], got [$3]"
+        fails=$((fails + 1))
+    fi
 }
 run() { timeout 20 "$S" . -- "$@" 2>&1; }
 # (what cat says of PRODUCT; not what the makers' do, at the same time)
@@ -565,4 +576,4 @@ if command -v gcc > /dev/null; then
     check "    and once it's gone" "pass" "$(run cat check/none | head -1)"
     cd "$t"
 fi
-[ "$fails" = 0 ] && echo "all passed" || { echo "$fails failed"; exit 1; }
+[ "$fails" = 0 ] && echo "${green}all passed${plain}" || { echo "${red}$fails failed${plain}"; exit 1; }

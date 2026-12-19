@@ -20,6 +20,9 @@ seed = int(sys.argv[2]) if len(sys.argv) > 2 else random.randrange(1 << 30)
 rnd = random.Random(seed)
 makerfs = Path(__file__).resolve().parents[1] / "target/release/makerfs"
 N = 12
+# (in color at a terminal, unless NO_COLOR says not)
+COLOR = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+GREEN, RED, PLAIN = ("\033[32m", "\033[31m", "\033[0m") if COLOR else ("", "", "")
 
 MAKER = """
 from concurrent.futures import ThreadPoolExecutor
@@ -152,7 +155,7 @@ with tempfile.TemporaryDirectory() as tmp:
             v = should(n)
             got = (top / f"out.{n}").read_text() if (top / f"code.{n}").read_text() == "0\n" else None
             if got != v:
-                print(f"seed {seed}, round {i}: p/{n} is {got}, not {v}; rules {rules}\n{r.stderr[-2000:]}")
+                print(f"{RED}seed {seed}, round {i}: p/{n} is {got}, not {v}{PLAIN}; rules {rules}\n{r.stderr[-2000:]}")
                 os.kill(os.getpid(), signal.SIGINT) if "-i" in sys.argv else sys.exit(1)
             checked += 1
         # (and again: nothing's made, but what fails)
@@ -160,5 +163,5 @@ with tempfile.TemporaryDirectory() as tmp:
         last = r.stderr.splitlines()[-1]
         made += not last.startswith("makerfs: made 0 ")
     print(
-        f"seed {seed}: {rounds} rounds, {checked} products right, {killed} killed, {made} made something again for nothing"
+        f"{GREEN}seed {seed}: {rounds} rounds, {checked} products right, {killed} killed, {made} made something again for nothing{PLAIN}"
     )
