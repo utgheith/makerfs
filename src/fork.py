@@ -33,6 +33,9 @@ import traceback
 from collections.abc import Iterable
 from typing import NoReturn
 
+# (Ubuntu's Python has apport's hook, which looks up sys.argv[0], "-c", here:
+# a product of this maker, then, which can't be had while it loads)
+sys.excepthook = traceback.print_exception
 marks = os.environ.pop("MAKERFS_JOB")
 prctl, PR_SET_CHILD_SUBREAPER = ctypes.CDLL(None).prctl, 36
 # (stdin and stdout are ours: the maker's are /dev/null and stderr)
